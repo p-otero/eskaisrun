@@ -1,0 +1,12 @@
+[package]
+name = "eskaisrun-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+eskaisrun-core = { version = "0.1.0", path = "../eskaisrun-core" }
+
+[lints]
+workspace = true

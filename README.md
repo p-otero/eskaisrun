@@ -13,8 +13,8 @@ A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberatel
 
 ## Proposed stack
 
-- Rust
-- GPUI + `gpui-component`
+- Rust stable, edition 2024
+- GPUI family; M1 evaluates `gpui-kit` 0.6.x as the aligned GPUI + component facade
 - Nucleo for fuzzy matching
 - SQLite for clipboard history, frecency and settings
 - Windows APIs via `windows-rs`
@@ -33,7 +33,14 @@ A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberatel
 
 Then add KeePass/KDBX secrets.
 
+## Engineering
+
+Every change is expected to pass formatting, clippy, tests, dependency policy, architecture checks and a release build. Performance and security regressions are first-class review concerns, not cleanup work.
+
+See [Engineering Baseline](docs/ENGINEERING.md) and the [ADRs](docs/adr/).
+
 ## Docs
 
 - [PRD](docs/PRD.md)
+- [Engineering Baseline](docs/ENGINEERING.md)
 - [Interactive HTML mockup](mockup/index.html)
