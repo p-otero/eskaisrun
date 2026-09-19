@@ -35,7 +35,7 @@ jobs:
       - name: Prepare persistent local state
         run: |
           $stateRoot = Join-Path $env:LOCALAPPDATA "EskaisRun"
-          $target = Join-Path $stateRoot "cargo-target"
+          $target = Join-Path $stateRoot "cargo-target-actions"
           New-Item -ItemType Directory -Force -Path $target | Out-Null
           "CARGO_TARGET_DIR=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CARGO_TERM_COLOR=always" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

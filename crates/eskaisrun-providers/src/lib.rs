@@ -1,4 +1,6 @@
-//! Search providers and provider adapters.
+//! Search providers, persistence and provider adapters.
+
+pub mod clipboard;
 
 use eskaisrun_core::ProviderKind;
 

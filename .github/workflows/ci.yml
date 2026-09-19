@@ -38,7 +38,7 @@ jobs:
       - name: Prepare persistent local state
         run: |
           $stateRoot = Join-Path $env:LOCALAPPDATA "EskaisRun"
-          $target = Join-Path $stateRoot "cargo-target"
+          $target = Join-Path $stateRoot "cargo-target-actions"
           $tools = Join-Path $stateRoot "cargo-tools"
           $toolsBin = Join-Path $tools "bin"
 
@@ -69,7 +69,7 @@ jobs:
         run: ./scripts/check-architecture.ps1
 
       - name: Install cargo-deny for full validation
-        if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review'
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
         run: |
           $deny = Join-Path $env:ESKAISRUN_CARGO_TOOLS "bin\cargo-deny.exe"
           if (-not (Test-Path -LiteralPath $deny)) {
@@ -77,9 +77,9 @@ jobs:
           }
 
       - name: Dependency policy
-        if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review'
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
         run: cargo deny check
 
       - name: Release build
-        if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review'
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
         run: cargo build --locked --workspace --release

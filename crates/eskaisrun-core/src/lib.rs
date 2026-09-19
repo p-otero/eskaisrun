@@ -9,7 +9,72 @@ pub enum ProviderKind {
     File,
 }
 
-/// Current interaction surface inside the launcher.
+/// Stable identifier for a built-in `EskaisRun` command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommandId {
+    ClipboardHistory,
+}
+
+impl CommandId {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClipboardHistory => "clipboard-history",
+        }
+    }
+}
+
+/// Category used to group built-in commands in Root Search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandCategory {
+    Utilities,
+}
+
+/// A launcher surface that can be addressed by a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LauncherViewId {
+    #[default]
+    RootSearch,
+    ClipboardHistory,
+}
+
+/// Where a dedicated view was opened from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewOrigin {
+    #[default]
+    RootSearch,
+    DirectHotkey,
+}
+
+/// Execution target for a built-in command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandTarget {
+    View(LauncherViewId),
+}
+
+/// Immutable metadata for a built-in command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandDefinition {
+    pub id: CommandId,
+    pub name: &'static str,
+    pub category: CommandCategory,
+    pub icon: Option<&'static str>,
+    pub target: CommandTarget,
+}
+
+/// Clipboard History is deliberately a command, not a Root Search provider.
+pub const CLIPBOARD_HISTORY_COMMAND: CommandDefinition = CommandDefinition {
+    id: CommandId::ClipboardHistory,
+    name: "Clipboard History",
+    category: CommandCategory::Utilities,
+    icon: Some("C"),
+    target: CommandTarget::View(LauncherViewId::ClipboardHistory),
+};
+
+/// Built-in commands currently discoverable from Root Search.
+pub const BUILTIN_COMMANDS: [CommandDefinition; 1] = [CLIPBOARD_HISTORY_COMMAND];
+
+/// Current interaction mode inside a launcher view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LauncherMode {
     #[default]
@@ -35,13 +100,20 @@ pub enum LauncherEffect {
     ExecutePrimary { result_index: usize },
     ExecuteAction { result_index: usize, action_index: usize },
     ClearQuery,
+    ViewChanged(LauncherViewId),
     Hide,
 }
 
-/// Pure keyboard-first interaction state.
+/// Pure keyboard-first interaction and navigation state.
+///
+/// Root Search and dedicated command views keep independent queries so returning
+/// from a command does not destroy the Root Search context that opened it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LauncherState {
-    query: String,
+    active_view: LauncherViewId,
+    view_origin: ViewOrigin,
+    root_query: String,
+    clipboard_query: String,
     mode: LauncherMode,
     selected_result: usize,
     selected_action: usize,
@@ -50,7 +122,20 @@ pub struct LauncherState {
 impl LauncherState {
     #[must_use]
     pub fn query(&self) -> &str {
-        &self.query
+        match self.active_view {
+            LauncherViewId::RootSearch => &self.root_query,
+            LauncherViewId::ClipboardHistory => &self.clipboard_query,
+        }
+    }
+
+    #[must_use]
+    pub const fn active_view(&self) -> LauncherViewId {
+        self.active_view
+    }
+
+    #[must_use]
+    pub const fn view_origin(&self) -> ViewOrigin {
+        self.view_origin
     }
 
     #[must_use]
@@ -68,9 +153,32 @@ impl LauncherState {
         self.selected_action
     }
 
-    pub fn reset_for_show(&mut self) {
+    /// Reset the launcher to Root Search for a normal launcher activation.
+    pub fn reset_for_root_show(&mut self) {
+        self.active_view = LauncherViewId::RootSearch;
+        self.view_origin = ViewOrigin::RootSearch;
         self.mode = LauncherMode::Search;
+        self.selected_result = 0;
         self.selected_action = 0;
+    }
+
+    /// Keep M1 callers source-compatible while normal launcher activation
+    /// continues to mean Root Search.
+    pub fn reset_for_show(&mut self) {
+        self.reset_for_root_show();
+    }
+
+    /// Open a dedicated view and remember how it should behave on Escape.
+    pub fn open_view(&mut self, view: LauncherViewId, origin: ViewOrigin) {
+        self.active_view = view;
+        self.view_origin = origin;
+        self.mode = LauncherMode::Search;
+        self.selected_result = 0;
+        self.selected_action = 0;
+
+        if view == LauncherViewId::ClipboardHistory {
+            self.clipboard_query.clear();
+        }
     }
 
     pub fn dispatch(
@@ -81,7 +189,10 @@ impl LauncherState {
     ) -> LauncherEffect {
         match command {
             LauncherCommand::SetQuery(query) => {
-                self.query = query;
+                match self.active_view {
+                    LauncherViewId::RootSearch => self.root_query = query,
+                    LauncherViewId::ClipboardHistory => self.clipboard_query = query,
+                }
                 self.mode = LauncherMode::Search;
                 self.selected_result = 0;
                 self.selected_action = 0;
@@ -130,18 +241,34 @@ impl LauncherState {
                 }
                 LauncherEffect::None
             }
-            LauncherCommand::Escape => {
-                if self.mode == LauncherMode::Actions {
-                    self.mode = LauncherMode::Search;
-                    self.selected_action = 0;
-                    LauncherEffect::None
-                } else if self.query.is_empty() {
-                    LauncherEffect::Hide
-                } else {
-                    self.query.clear();
-                    self.selected_result = 0;
-                    LauncherEffect::ClearQuery
-                }
+            LauncherCommand::Escape => self.escape(),
+        }
+    }
+
+    fn escape(&mut self) -> LauncherEffect {
+        if self.mode == LauncherMode::Actions {
+            self.mode = LauncherMode::Search;
+            self.selected_action = 0;
+            return LauncherEffect::None;
+        }
+
+        if !self.query().is_empty() {
+            match self.active_view {
+                LauncherViewId::RootSearch => self.root_query.clear(),
+                LauncherViewId::ClipboardHistory => self.clipboard_query.clear(),
+            }
+            self.selected_result = 0;
+            return LauncherEffect::ClearQuery;
+        }
+
+        match (self.active_view, self.view_origin) {
+            (LauncherViewId::RootSearch, _) | (_, ViewOrigin::DirectHotkey) => LauncherEffect::Hide,
+            (LauncherViewId::ClipboardHistory, ViewOrigin::RootSearch) => {
+                self.active_view = LauncherViewId::RootSearch;
+                self.mode = LauncherMode::Search;
+                self.selected_result = 0;
+                self.selected_action = 0;
+                LauncherEffect::ViewChanged(LauncherViewId::RootSearch)
             }
         }
     }
@@ -164,6 +291,16 @@ const fn previous_index(current: usize, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_history_is_a_root_command() {
+        assert_eq!(BUILTIN_COMMANDS.len(), 1);
+        assert_eq!(BUILTIN_COMMANDS[0].id, CommandId::ClipboardHistory);
+        assert_eq!(
+            BUILTIN_COMMANDS[0].target,
+            CommandTarget::View(LauncherViewId::ClipboardHistory)
+        );
+    }
 
     #[test]
     fn result_navigation_wraps() {
@@ -191,15 +328,53 @@ mod tests {
     }
 
     #[test]
-    fn escape_steps_back_before_hiding() {
+    fn root_escape_steps_back_before_hiding() {
         let mut state = LauncherState::default();
-        state.dispatch(LauncherCommand::SetQuery("vpn".into()), 2, 2);
-        state.dispatch(LauncherCommand::OpenActions, 2, 2);
+        state.dispatch(LauncherCommand::SetQuery("clipboard".into()), 1, 2);
+        state.dispatch(LauncherCommand::OpenActions, 1, 2);
 
-        assert_eq!(state.dispatch(LauncherCommand::Escape, 2, 2), LauncherEffect::None);
+        assert_eq!(state.dispatch(LauncherCommand::Escape, 1, 2), LauncherEffect::None);
         assert_eq!(state.mode(), LauncherMode::Search);
-        assert_eq!(state.dispatch(LauncherCommand::Escape, 2, 2), LauncherEffect::ClearQuery);
+        assert_eq!(state.dispatch(LauncherCommand::Escape, 1, 2), LauncherEffect::ClearQuery);
         assert_eq!(state.query(), "");
-        assert_eq!(state.dispatch(LauncherCommand::Escape, 2, 2), LauncherEffect::Hide);
+        assert_eq!(state.dispatch(LauncherCommand::Escape, 1, 2), LauncherEffect::Hide);
+    }
+
+    #[test]
+    fn clipboard_escape_returns_to_root_when_opened_from_root() {
+        let mut state = LauncherState::default();
+        state.dispatch(LauncherCommand::SetQuery("clip".into()), 1, 0);
+        state.open_view(LauncherViewId::ClipboardHistory, ViewOrigin::RootSearch);
+
+        assert_eq!(state.active_view(), LauncherViewId::ClipboardHistory);
+        assert_eq!(
+            state.dispatch(LauncherCommand::Escape, 4, 3),
+            LauncherEffect::ViewChanged(LauncherViewId::RootSearch)
+        );
+        assert_eq!(state.active_view(), LauncherViewId::RootSearch);
+        assert_eq!(state.query(), "clip");
+    }
+
+    #[test]
+    fn clipboard_escape_hides_when_opened_from_direct_hotkey() {
+        let mut state = LauncherState::default();
+        state.open_view(LauncherViewId::ClipboardHistory, ViewOrigin::DirectHotkey);
+
+        assert_eq!(state.dispatch(LauncherCommand::Escape, 4, 3), LauncherEffect::Hide);
+    }
+
+    #[test]
+    fn clipboard_query_is_cleared_before_navigation() {
+        let mut state = LauncherState::default();
+        state.open_view(LauncherViewId::ClipboardHistory, ViewOrigin::RootSearch);
+        state.dispatch(LauncherCommand::SetQuery("docker".into()), 3, 3);
+
+        assert_eq!(state.dispatch(LauncherCommand::Escape, 3, 3), LauncherEffect::ClearQuery);
+        assert_eq!(state.active_view(), LauncherViewId::ClipboardHistory);
+        assert_eq!(state.query(), "");
+        assert_eq!(
+            state.dispatch(LauncherCommand::Escape, 3, 3),
+            LauncherEffect::ViewChanged(LauncherViewId::RootSearch)
+        );
     }
 }

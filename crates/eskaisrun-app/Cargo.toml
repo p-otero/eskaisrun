@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-channel = "2.5.0"
 eskaisrun-core = { version = "0.1.0", path = "../eskaisrun-core" }
 eskaisrun-platform = { version = "0.1.0", path = "../eskaisrun-platform" }
 eskaisrun-providers = { version = "0.1.0", path = "../eskaisrun-providers" }

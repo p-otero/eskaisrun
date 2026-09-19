@@ -1,30 +1,22 @@
 mod launcher;
+mod runtime;
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicIsize, Ordering},
-    },
+    sync::{Arc, atomic::AtomicIsize},
     time::Instant,
 };
 
+use async_channel::bounded;
 use gpui_kit::component::{Root, Theme, ThemeMode};
 use gpui_kit::{
-    AppContext, Global, Styled, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowOptions, px, size, transparent_black,
+    AppContext, Styled, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
+    px, size, transparent_black,
 };
 use launcher::LauncherView;
+use runtime::{PlatformRuntime, UiRuntime, start_clipboard_worker};
 
 #[cfg(target_os = "windows")]
-use eskaisrun_platform::windows::{LauncherHotkey, LauncherHotkeyBinding};
-
-#[cfg(target_os = "windows")]
-struct HotkeyGlobal {
-    _registration: LauncherHotkey,
-}
-
-#[cfg(target_os = "windows")]
-impl Global for HotkeyGlobal {}
+use eskaisrun_platform::windows::LauncherHotkeyBinding;
 
 #[cfg(target_os = "windows")]
 fn requested_hotkey_binding() -> Option<LauncherHotkeyBinding> {
@@ -53,35 +45,29 @@ fn main() {
 
         launcher::init(cx);
 
+        let (ui_events_tx, ui_events_rx) = bounded(128);
+        let clipboard_startup = match start_clipboard_worker(ui_events_tx.clone()) {
+            Ok(startup) => startup,
+            Err(error) => {
+                eprintln!("[startup] failed to initialize Clipboard History: {error}");
+                return;
+            }
+        };
+
         #[cfg(target_os = "windows")]
         {
-            if let Some(binding) = requested_hotkey_binding() {
-                let hwnd_for_hotkey = Arc::clone(&native_hwnd);
-                match LauncherHotkey::register(binding, move || {
-                    let hwnd = hwnd_for_hotkey.load(Ordering::Acquire);
-                    if hwnd == 0 {
-                        return;
-                    }
-
-                    let activation_started = Instant::now();
-                    let visible = eskaisrun_platform::windows::toggle_window(hwnd);
-                    if visible {
-                        eprintln!(
-                            "[perf] hotkey_to_native_show_ms={:.3}",
-                            activation_started.elapsed().as_secs_f64() * 1_000.0
-                        );
-                    }
-                }) {
-                    Ok(registration) => {
-                        eprintln!("[hotkey] registered {}", binding.label());
-                        cx.set_global(HotkeyGlobal { _registration: registration });
-                    }
-                    Err(error) => {
-                        eprintln!("[hotkey] failed to register {}: {error}", binding.label());
-                    }
+            match PlatformRuntime::start(
+                clipboard_startup.worker.clone(),
+                ui_events_tx,
+                Arc::clone(&native_hwnd),
+                requested_hotkey_binding(),
+                clipboard_startup.command_hotkey.as_ref(),
+            ) {
+                Ok(runtime) => cx.set_global(runtime),
+                Err(error) => {
+                    eprintln!("[startup] failed to initialize Windows runtime: {error}");
+                    return;
                 }
-            } else {
-                eprintln!("[hotkey] registration disabled for harness mode");
             }
         }
 
@@ -92,15 +78,29 @@ fn main() {
             window_background: WindowBackgroundAppearance::Blurred,
             ..Default::default()
         };
+
         let hwnd_for_window = Arc::clone(&native_hwnd);
+        let initial_clipboard = clipboard_startup.entries;
+        let command_hotkey = clipboard_startup.command_hotkey;
+        let clipboard_worker = clipboard_startup.worker;
 
         cx.spawn(async move |cx| {
             let result = cx.open_window(window_options, move |window, cx| {
                 window.activate_window();
                 window.set_window_title("EskaisRun");
+
                 let view = cx.new(|cx| {
-                    LauncherView::new(window, cx, hwnd_for_window.as_ref(), startup_started)
+                    LauncherView::new(
+                        window,
+                        cx,
+                        hwnd_for_window.as_ref(),
+                        startup_started,
+                        initial_clipboard,
+                        UiRuntime { events: ui_events_rx, worker: clipboard_worker },
+                        command_hotkey,
+                    )
                 });
+
                 cx.new(|cx| Root::new(view, window, cx).bordered(false).bg(transparent_black()))
             });
 
