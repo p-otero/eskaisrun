@@ -9,6 +9,10 @@ rust-version.workspace = true
 eskaisrun-core = { version = "0.1.0", path = "../eskaisrun-core" }
 eskaisrun-platform = { version = "0.1.0", path = "../eskaisrun-platform" }
 eskaisrun-providers = { version = "0.1.0", path = "../eskaisrun-providers" }
+gpui-kit = { version = "0.6.1", default-features = false, features = ["component"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6.2"
 
 [lints]
 workspace = true

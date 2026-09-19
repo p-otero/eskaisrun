@@ -2,8 +2,18 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "mockup/**"
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "mockup/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,33 +25,61 @@ concurrency:
 jobs:
   quality:
     name: Windows quality gates
-    runs-on: windows-latest
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: powershell
+
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy,rustfmt
+      - name: Prepare persistent local state
+        run: |
+          $stateRoot = Join-Path $env:LOCALAPPDATA "EskaisRun"
+          $target = Join-Path $stateRoot "cargo-target"
+          $tools = Join-Path $stateRoot "cargo-tools"
+          $toolsBin = Join-Path $tools "bin"
 
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.144,cargo-deny@0.20.2
+          New-Item -ItemType Directory -Force -Path $target, $toolsBin | Out-Null
+
+          "CARGO_TARGET_DIR=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TERM_COLOR=always" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ESKAISRUN_CARGO_TOOLS=$tools" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $toolsBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          Write-Host "Runner: $env:RUNNER_NAME"
+          Write-Host "Cargo target: $target"
+          Write-Host "Project tools: $tools"
+
+      - name: Ensure Rust toolchain
+        run: ./scripts/ensure-rust-toolchain.ps1
 
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Tests
-        run: cargo nextest run --workspace --all-features
-
-      - name: Dependency policy
-        run: cargo deny check
+        run: cargo test --locked --workspace --all-features
 
       - name: Architecture boundaries
-        shell: pwsh
         run: ./scripts/check-architecture.ps1
 
+      - name: Install cargo-deny for full validation
+        if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review'
+        run: |
+          $deny = Join-Path $env:ESKAISRUN_CARGO_TOOLS "bin\cargo-deny.exe"
+          if (-not (Test-Path -LiteralPath $deny)) {
+              cargo install cargo-deny --locked --version 0.20.2 --root $env:ESKAISRUN_CARGO_TOOLS
+          }
+
+      - name: Dependency policy
+        if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review'
+        run: cargo deny check
+
       - name: Release build
-        run: cargo build --workspace --release --locked
+        if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review'
+        run: cargo build --locked --workspace --release

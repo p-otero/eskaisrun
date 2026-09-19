@@ -1,0 +1,219 @@
+$ErrorActionPreference = "Stop"
+
+if (-not ("EskaisRunNative" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class EskaisRunNative
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    private const uint KEYEVENTF_KEYUP = 0x0002;
+    private const byte VK_SHIFT = 0x10;
+    private const byte VK_CONTROL = 0x11;
+    private const byte VK_MENU = 0x12;
+    private const byte VK_SPACE = 0x20;
+    private const byte VK_F12 = 0x7B;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    [DllImport("user32.dll")]
+    private static extern short VkKeyScan(char ch);
+
+    private static void KeyDown(byte vk)
+    {
+        keybd_event(vk, 0, 0, UIntPtr.Zero);
+    }
+
+    private static void KeyUp(byte vk)
+    {
+        keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    }
+
+    public static void SendVirtualKey(ushort vk)
+    {
+        byte key = (byte)vk;
+        KeyDown(key);
+        KeyUp(key);
+    }
+
+    public static void SendText(string text)
+    {
+        foreach (char ch in text)
+        {
+            short mapped = VkKeyScan(ch);
+            if (mapped == -1)
+            {
+                throw new InvalidOperationException("Character cannot be mapped by the active keyboard layout: " + ch);
+            }
+
+            byte key = (byte)(mapped & 0xff);
+            byte modifiers = (byte)((mapped >> 8) & 0xff);
+
+            if ((modifiers & 1) != 0) KeyDown(VK_SHIFT);
+            if ((modifiers & 2) != 0) KeyDown(VK_CONTROL);
+            if ((modifiers & 4) != 0) KeyDown(VK_MENU);
+
+            KeyDown(key);
+            KeyUp(key);
+
+            if ((modifiers & 4) != 0) KeyUp(VK_MENU);
+            if ((modifiers & 2) != 0) KeyUp(VK_CONTROL);
+            if ((modifiers & 1) != 0) KeyUp(VK_SHIFT);
+        }
+    }
+
+    public static void SendAltSpace()
+    {
+        KeyDown(VK_MENU);
+        KeyDown(VK_SPACE);
+        KeyUp(VK_SPACE);
+        KeyUp(VK_MENU);
+    }
+
+    public static void SendAltF12()
+    {
+        KeyDown(VK_MENU);
+        KeyDown(VK_F12);
+        KeyUp(VK_F12);
+        KeyUp(VK_MENU);
+    }
+}
+"@
+}
+
+Add-Type -AssemblyName System.Drawing
+
+function Wait-EskaisRunWindow {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Diagnostics.Process]$Process,
+        [int]$TimeoutMs = 10000
+    )
+
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt $TimeoutMs) {
+        if ($Process.HasExited) {
+            throw "EskaisRun exited before creating a window (exit code $($Process.ExitCode))."
+        }
+
+        $Process.Refresh()
+        if ($Process.MainWindowHandle -ne [IntPtr]::Zero) {
+            return $Process.MainWindowHandle
+        }
+
+        Start-Sleep -Milliseconds 25
+    }
+
+    throw "Timed out waiting for the EskaisRun window after ${TimeoutMs}ms."
+}
+
+function Set-EskaisRunForeground {
+    param([Parameter(Mandatory = $true)][IntPtr]$Handle)
+
+    [void][EskaisRunNative]::SetForegroundWindow($Handle)
+    Start-Sleep -Milliseconds 120
+}
+
+function Send-EskaisRunText {
+    param([Parameter(Mandatory = $true)][string]$Text)
+
+    [EskaisRunNative]::SendText($Text)
+}
+
+function Send-EskaisRunKey {
+    param([Parameter(Mandatory = $true)][UInt16]$VirtualKey)
+
+    [EskaisRunNative]::SendVirtualKey($VirtualKey)
+}
+
+function Send-EskaisRunAltSpace {
+    [EskaisRunNative]::SendAltSpace()
+}
+
+function Send-EskaisRunTestHotkey {
+    [EskaisRunNative]::SendAltF12()
+}
+
+function Hide-EskaisRunWindow {
+    param([Parameter(Mandatory = $true)][IntPtr]$Handle)
+
+    [void][EskaisRunNative]::ShowWindow($Handle, 0)
+}
+
+function Test-EskaisRunWindowVisible {
+    param([Parameter(Mandatory = $true)][IntPtr]$Handle)
+
+    return [EskaisRunNative]::IsWindowVisible($Handle)
+}
+
+function Save-EskaisRunWindowScreenshot {
+    param(
+        [Parameter(Mandatory = $true)][IntPtr]$Handle,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+
+    Set-EskaisRunForeground -Handle $Handle
+
+    $rect = New-Object EskaisRunNative+RECT
+    if (-not [EskaisRunNative]::GetWindowRect($Handle, [ref]$rect)) {
+        throw "GetWindowRect failed for HWND $Handle."
+    }
+
+    $width = $rect.Right - $rect.Left
+    $height = $rect.Bottom - $rect.Top
+    if ($width -le 0 -or $height -le 0) {
+        throw "Invalid window bounds ${width}x${height}."
+    }
+
+    $parent = Split-Path -Parent $Path
+    if ($parent) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+
+    $bitmap = New-Object System.Drawing.Bitmap -ArgumentList $width, $height
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.CopyFromScreen(
+            $rect.Left,
+            $rect.Top,
+            0,
+            0,
+            $bitmap.Size,
+            [System.Drawing.CopyPixelOperation]::SourceCopy
+        )
+        $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+    finally {
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
+
+    return [pscustomobject]@{
+        Path = $Path
+        Width = $width
+        Height = $height
+    }
+}

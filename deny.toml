@@ -4,18 +4,35 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # Unmaintained crates with no safe upgrade, all pulled in transitively by
+    # gpui-kit 0.6.1; none of their consumers accept a semver-compatible fix yet.
+    { id = "RUSTSEC-2024-0384", reason = "instant via gpui-base/notify-types; replaced by web-time upstream, no compatible release yet" },
+    { id = "RUSTSEC-2024-0436", reason = "paste via gpui-component/metal/pulp; archived by author, no drop-in switch available in consumers" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile via gpui-pre-reqwest; merged into rustls-pki-types, consumer not yet migrated" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser via cosmic-text 0.19/fontdb 0.23 and usvg 0.45/0.46 + rustybuzz 0.20; fontdb 0.24 (ttf-parser-free) is semver-incompatible" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz via usvg 0.45/0.46; replacement harfrust not yet adopted by resvg/usvg" },
+    # quick-xml 0.38 DoS advisories via zbus_xml 5.1.0 (Linux accessibility stack);
+    # zbus_xml pins ^0.38 so the fixed >=0.41 is semver-incompatible.
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.38 via zbus_xml 5.1.0; fix requires quick-xml >=0.41, semver-incompatible with zbus_xml" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.38 via zbus_xml 5.1.0; fix requires quick-xml >=0.41, semver-incompatible with zbus_xml" },
+]
 
 [licenses]
 version = 2
 confidence-threshold = 0.93
 allow = [
+  "0BSD",
   "Apache-2.0",
   "BSD-2-Clause",
   "BSD-3-Clause",
+  "CC0-1.0",
   "ISC",
   "MIT",
+  "MPL-2.0",
   "Unicode-3.0",
   "Zlib",
+  "bzip2-1.0.6",
 ]
 
 [bans]

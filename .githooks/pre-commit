@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "pre-commit: cargo is required" >&2
+  exit 1
+fi
+
+mapfile -d '' staged_rs < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.rs')
+
+if (( ${#staged_rs[@]} == 0 )); then
+  exit 0
+fi
+
+# Re-staging an entire file after formatting could accidentally include
+# unrelated unstaged hunks. Refuse that case instead of silently widening
+# the commit.
+for file in "${staged_rs[@]}"; do
+  if ! git diff --quiet -- "$file"; then
+    echo "pre-commit: $file has staged and unstaged changes; stage or stash it before committing" >&2
+    exit 1
+  fi
+done
+
+cargo fmt --all
+
+# Preserve the original commit scope while including rustfmt's changes.
+for file in "${staged_rs[@]}"; do
+  if [[ -f "$file" ]]; then
+    git add -- "$file"
+  fi
+done
