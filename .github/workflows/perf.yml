@@ -45,7 +45,75 @@ jobs:
       - name: Measure native launcher
         run: |
           $exe = Join-Path $env:CARGO_TARGET_DIR "release\eskaisrun.exe"
-          ./scripts/measure-performance.ps1 -ExePath $exe -OutputDir "artifacts/perf/head" -ToggleCycles 100
+          $localAppData = Join-Path $env:RUNNER_TEMP "eskaisrun-perf-head-profile-$env:GITHUB_RUN_ID"
+          if (Test-Path $localAppData) {
+              Remove-Item -LiteralPath $localAppData -Recurse -Force
+          }
+          ./scripts/measure-performance.ps1 -ExePath $exe `
+              -OutputDir "artifacts/perf/head" -LocalAppData $localAppData -ToggleCycles 100
+
+      - name: Measure startup, warm cache and forced index refresh
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR "release\eskaisrun.exe"
+          $localAppData = Join-Path $env:RUNNER_TEMP "eskaisrun-perf-memory-$env:GITHUB_RUN_ID"
+          if (Test-Path $localAppData) {
+              Remove-Item -LiteralPath $localAppData -Recurse -Force
+          }
+          ./scripts/measure-startup-memory.ps1 -ExePath $exe `
+              -OutputDir "artifacts/perf/memory/fresh" -LocalAppData $localAppData
+          ./scripts/measure-startup-memory.ps1 -ExePath $exe `
+              -OutputDir "artifacts/perf/memory/warm" -LocalAppData $localAppData
+          ./scripts/measure-startup-memory.ps1 -ExePath $exe `
+              -OutputDir "artifacts/perf/memory/forced" -LocalAppData $localAppData -ForceIndexRefresh
+
+      - name: Summarize warm cache versus forced AppsFolder
+        run: |
+          function Read-MemoryReport([string]$Name) {
+              Get-Content "artifacts/perf/memory/$Name/startup-memory.json" -Raw | ConvertFrom-Json
+          }
+          $fresh = Read-MemoryReport "fresh"
+          $warm = Read-MemoryReport "warm"
+          $forced = Read-MemoryReport "forced"
+
+          $summary = [ordered]@{
+              fresh = [ordered]@{
+                  cache_hit = $fresh.IndexCacheHit
+                  refresh_ms = $fresh.IndexRefreshMs
+                  applications = $fresh.ApplicationsIndexed
+                  growth_working_set_mb = $fresh.ShellGrowthWorkingSetMb
+                  growth_working_set_private_mb = $fresh.ShellGrowthWorkingSetPrivateMb
+              }
+              warm = [ordered]@{
+                  cache_hit = $warm.IndexCacheHit
+                  refresh_ms = $warm.IndexRefreshMs
+                  icon_requests = $warm.IconRequests
+                  icon_shell_ms = $warm.IconShellMs
+                  icon_batch_ms = $warm.IconBatchMs
+                  growth_working_set_mb = $warm.ShellGrowthWorkingSetMb
+                  growth_working_set_private_mb = $warm.ShellGrowthWorkingSetPrivateMb
+              }
+              forced = [ordered]@{
+                  cache_hit = $forced.IndexCacheHit
+                  refresh_ms = $forced.IndexRefreshMs
+                  applications = $forced.ApplicationsIndexed
+                  growth_working_set_mb = $forced.ShellGrowthWorkingSetMb
+                  growth_working_set_private_mb = $forced.ShellGrowthWorkingSetPrivateMb
+              }
+              # Extra memory that a single AppsFolder pass leaves behind compared with
+              # a warm start. Decides whether an out-of-process helper is worth it.
+              appsfolder_residual_working_set_mb = [Math]::Round(
+                  [double]$forced.PlateauWorkingSetMb - [double]$warm.PlateauWorkingSetMb,
+                  2
+              )
+              appsfolder_residual_working_set_private_mb = [Math]::Round(
+                  [double]$forced.PlateauWorkingSetPrivateMb - [double]$warm.PlateauWorkingSetPrivateMb,
+                  2
+              )
+          }
+
+          $json = $summary | ConvertTo-Json -Depth 4
+          $json | Set-Content "artifacts/perf/memory/summary.json" -Encoding UTF8
+          Write-Host $json
 
       - name: Measure Clipboard History search
         run: |
@@ -84,8 +152,18 @@ jobs:
               $env:CARGO_TARGET_DIR = $baselineTarget
               Push-Location $baselineDir
               cargo build --locked --release -p eskaisrun
+              # Build main's binary, but always measure with the HEAD script so both
+              # reports share the same schema (the base revision may predate it).
+              # Each binary gets its own isolated profile: the base revision may not
+              # understand a state database written by the newer one.
               $exe = Join-Path $baselineTarget "release\eskaisrun.exe"
-              ./scripts/measure-performance.ps1 -ExePath $exe -OutputDir "$env:GITHUB_WORKSPACE/artifacts/perf/main" -ToggleCycles 100
+              $mainProfile = Join-Path $env:RUNNER_TEMP "eskaisrun-perf-main-profile-$env:GITHUB_RUN_ID"
+              if (Test-Path $mainProfile) {
+                  Remove-Item -LiteralPath $mainProfile -Recurse -Force
+              }
+              & "$env:GITHUB_WORKSPACE\scripts\measure-performance.ps1" `
+                  -ExePath $exe -OutputDir "$env:GITHUB_WORKSPACE/artifacts/perf/main" `
+                  -LocalAppData $mainProfile -ToggleCycles 100
           }
           finally {
               Pop-Location
@@ -97,6 +175,20 @@ jobs:
       - name: Summarize performance delta
         if: github.event_name == 'pull_request'
         run: |
+          function Get-ReportValue($Report, [string]$Path) {
+              $value = $Report
+              foreach ($segment in $Path.Split('.')) {
+                  if ($null -eq $value) {
+                      break
+                  }
+                  $value = $value.PSObject.Properties[$segment].Value
+              }
+              if ($null -eq $value) {
+                  throw "Performance report is missing '$Path'."
+              }
+              return $value
+          }
+
           $head = Get-Content "artifacts/perf/head/perf.json" -Raw | ConvertFrom-Json
           $main = Get-Content "artifacts/perf/main/perf.json" -Raw | ConvertFrom-Json
 
@@ -104,19 +196,28 @@ jobs:
               base_ref = $env:GITHUB_BASE_REF
               head_sha = $env:GITHUB_SHA
               working_set_avg_delta_mb = [Math]::Round(
-                  [double]$head.idle.working_set_avg_mb - [double]$main.idle.working_set_avg_mb,
+                  [double](Get-ReportValue $head 'idle.working_set_avg_mb') -
+                      [double](Get-ReportValue $main 'idle.working_set_avg_mb'),
                   2
               )
-              private_avg_delta_mb = [Math]::Round(
-                  [double]$head.idle.private_avg_mb - [double]$main.idle.private_avg_mb,
+              working_set_private_avg_delta_mb = [Math]::Round(
+                  [double](Get-ReportValue $head 'idle.working_set_private_avg_mb') -
+                      [double](Get-ReportValue $main 'idle.working_set_private_avg_mb'),
+                  2
+              )
+              commit_avg_delta_mb = [Math]::Round(
+                  [double](Get-ReportValue $head 'idle.commit_avg_mb') -
+                      [double](Get-ReportValue $main 'idle.commit_avg_mb'),
                   2
               )
               process_to_window_delta_ms = [Math]::Round(
-                  [double]$head.process_to_window_ms - [double]$main.process_to_window_ms,
+                  [double](Get-ReportValue $head 'process_to_window_ms') -
+                      [double](Get-ReportValue $main 'process_to_window_ms'),
                   3
               )
               binary_size_delta_mb = [Math]::Round(
-                  [double]$head.binary.size_mb - [double]$main.binary.size_mb,
+                  [double](Get-ReportValue $head 'binary.size_mb') -
+                      [double](Get-ReportValue $main 'binary.size_mb'),
                   2
               )
           }

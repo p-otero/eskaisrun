@@ -61,10 +61,11 @@ try {
     Send-EskaisRunKey -VirtualKey 0x1B # Escape: return to Root Search
     Start-Sleep -Milliseconds 200
 
+    # Secrets are not part of Root Search; an unmatched query shows the empty state.
     Send-EskaisRunText -Text "vpn"
     Start-Sleep -Milliseconds 250
-    $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "04-search-vpn.png")
-    $screenshots += [pscustomobject]@{ Name = "search-vpn"; File = "04-search-vpn.png"; Width = $capture.Width; Height = $capture.Height }
+    $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "04-search-no-match.png")
+    $screenshots += [pscustomobject]@{ Name = "search-no-match"; File = "04-search-no-match.png"; Width = $capture.Width; Height = $capture.Height }
 
     Send-EskaisRunKey -VirtualKey 0x1B # Escape: clear query
     Start-Sleep -Milliseconds 200
@@ -77,6 +78,39 @@ try {
     Start-Sleep -Milliseconds 250
     $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "06-actions.png")
     $screenshots += [pscustomobject]@{ Name = "actions"; File = "06-actions.png"; Width = $capture.Width; Height = $capture.Height }
+
+    Send-EskaisRunKey -VirtualKey 0x1B # Escape: close actions
+    Start-Sleep -Milliseconds 150
+
+    # M2b: built-in commands are searchable Root Search items next to applications.
+    Send-EskaisRunText -Text "clipboard"
+    Start-Sleep -Milliseconds 250
+    $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "07-root-command-search.png")
+    $screenshots += [pscustomobject]@{ Name = "root-command-search"; File = "07-root-command-search.png"; Width = $capture.Width; Height = $capture.Height }
+
+    # M2b: configure an alias from the Root Search action panel.
+    Send-EskaisRunKey -VirtualKey 0x09 # Tab: open actions
+    Send-EskaisRunKey -VirtualKey 0x28 # Down: Set Hotkey
+    Send-EskaisRunKey -VirtualKey 0x28 # Down: Set Alias
+    Send-EskaisRunKey -VirtualKey 0x0D # Enter: start alias editing
+    Send-EskaisRunText -Text "cb"
+    Send-EskaisRunKey -VirtualKey 0x0D # Enter: commit alias
+    Start-Sleep -Milliseconds 250
+    $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "08-command-alias.png")
+    $screenshots += [pscustomobject]@{ Name = "command-alias"; File = "08-command-alias.png"; Width = $capture.Width; Height = $capture.Height }
+
+    Send-EskaisRunKey -VirtualKey 0x1B # Escape: clear query
+    Start-Sleep -Milliseconds 150
+
+    # M2b: configure a global shortcut from the Root Search action panel.
+    Send-EskaisRunText -Text "clipboard"
+    Send-EskaisRunKey -VirtualKey 0x09 # Tab: open actions
+    Send-EskaisRunKey -VirtualKey 0x28 # Down: Set Hotkey
+    Send-EskaisRunKey -VirtualKey 0x0D # Enter: start recording
+    Send-EskaisRunChord -VirtualKey 0x53 -Modifiers @(0x11, 0x12) # Ctrl+Alt+S
+    Start-Sleep -Milliseconds 250
+    $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "09-command-hotkey.png")
+    $screenshots += [pscustomobject]@{ Name = "command-hotkey"; File = "09-command-hotkey.png"; Width = $capture.Width; Height = $capture.Height }
 
     [pscustomobject]@{
         Runner = $env:RUNNER_NAME

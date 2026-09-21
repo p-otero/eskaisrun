@@ -1,5 +1,4 @@
 use std::{
-    env,
     error::Error,
     fmt, fs,
     path::{Path, PathBuf},
@@ -7,12 +6,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use eskaisrun_core::CommandId;
-use nucleo::{
-    Config, Nucleo,
-    pattern::{CaseMatching, Normalization},
-};
+use eskaisrun_core::{BUILTIN_COMMANDS, CommandId};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::nucleo_index::FuzzyIndex;
 
 pub const DEFAULT_MAX_UNPINNED: usize = 500;
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -50,6 +47,15 @@ impl Default for RetentionPolicy {
 pub struct StoredCommandHotkey {
     pub canonical: String,
     pub display: String,
+}
+
+/// Persisted per-command configuration and usage used by Root Search.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommandState {
+    pub hotkey: Option<StoredCommandHotkey>,
+    pub alias: Option<String>,
+    pub use_count: i64,
+    pub last_used_at: i64,
 }
 
 #[derive(Debug)]
@@ -262,15 +268,46 @@ impl ClipboardStore {
         &self,
         command: CommandId,
     ) -> Result<Option<StoredCommandHotkey>, ClipboardError> {
+        Ok(self.command_state(command)?.hotkey)
+    }
+
+    /// # Errors
+    /// Returns an error when SQLite cannot read command configuration.
+    pub fn command_state(&self, command: CommandId) -> Result<CommandState, ClipboardError> {
         self.connection
             .query_row(
-                "SELECT hotkey_canonical, hotkey_display
+                "SELECT hotkey_canonical, hotkey_display, alias, use_count, last_used_at
                  FROM command_config WHERE command_id = ?1",
                 params![command.as_str()],
-                |row| Ok(StoredCommandHotkey { canonical: row.get(0)?, display: row.get(1)? }),
+                |row| {
+                    let canonical: Option<String> = row.get(0)?;
+                    let display: Option<String> = row.get(1)?;
+                    Ok(CommandState {
+                        hotkey: match (canonical, display) {
+                            (Some(canonical), Some(display)) => {
+                                Some(StoredCommandHotkey { canonical, display })
+                            }
+                            _ => None,
+                        },
+                        alias: row.get(2)?,
+                        use_count: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                        last_used_at: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    })
+                },
             )
             .optional()
             .map_err(ClipboardError::from)
+            .map(std::option::Option::unwrap_or_default)
+    }
+
+    /// # Errors
+    /// Returns an error when SQLite cannot read command configuration.
+    pub fn command_states(&self) -> Result<Vec<(CommandId, CommandState)>, ClipboardError> {
+        let mut states = Vec::with_capacity(BUILTIN_COMMANDS.len());
+        for definition in &BUILTIN_COMMANDS {
+            states.push((definition.id, self.command_state(definition.id)?));
+        }
+        Ok(states)
     }
 
     /// # Errors
@@ -295,8 +332,42 @@ impl ClipboardStore {
     /// Returns an error when SQLite cannot clear command configuration.
     pub fn clear_command_hotkey(&self, command: CommandId) -> Result<(), ClipboardError> {
         self.connection.execute(
-            "DELETE FROM command_config WHERE command_id = ?1",
+            "UPDATE command_config SET hotkey_canonical = NULL, hotkey_display = NULL
+             WHERE command_id = ?1",
             params![command.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns an error when SQLite cannot persist the command alias.
+    pub fn save_command_alias(
+        &self,
+        command: CommandId,
+        alias: Option<&str>,
+    ) -> Result<(), ClipboardError> {
+        self.connection.execute(
+            "INSERT INTO command_config (command_id, alias) VALUES (?1, ?2)
+             ON CONFLICT(command_id) DO UPDATE SET alias = excluded.alias",
+            params![command.as_str(), alias],
+        )?;
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns an error when SQLite cannot persist command usage.
+    pub fn record_command_use(
+        &self,
+        command: CommandId,
+        now_millis: i64,
+    ) -> Result<(), ClipboardError> {
+        self.connection.execute(
+            "INSERT INTO command_config (command_id, use_count, last_used_at)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(command_id) DO UPDATE SET
+               use_count = use_count + 1,
+               last_used_at = excluded.last_used_at",
+            params![command.as_str(), now_millis],
         )?;
         Ok(())
     }
@@ -321,11 +392,45 @@ impl ClipboardStore {
                ON clipboard_entries(content_hash);
              CREATE TABLE IF NOT EXISTS command_config (
                command_id TEXT PRIMARY KEY,
-               hotkey_canonical TEXT NOT NULL,
-               hotkey_display TEXT NOT NULL
+               hotkey_canonical TEXT,
+               hotkey_display TEXT,
+               alias TEXT,
+               use_count INTEGER NOT NULL DEFAULT 0,
+               last_used_at INTEGER NOT NULL DEFAULT 0
              );",
         )?;
+        self.migrate_command_config()?;
         Ok(())
+    }
+
+    fn migrate_command_config(&self) -> Result<(), ClipboardError> {
+        if self.has_column("command_config", "alias")? {
+            return Ok(());
+        }
+
+        self.connection.execute_batch(
+            "ALTER TABLE command_config RENAME TO command_config_legacy;
+             CREATE TABLE command_config (
+               command_id TEXT PRIMARY KEY,
+               hotkey_canonical TEXT,
+               hotkey_display TEXT,
+               alias TEXT,
+               use_count INTEGER NOT NULL DEFAULT 0,
+               last_used_at INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO command_config (command_id, hotkey_canonical, hotkey_display)
+               SELECT command_id, hotkey_canonical, hotkey_display FROM command_config_legacy;
+             DROP TABLE command_config_legacy;",
+        )?;
+        Ok(())
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool, ClipboardError> {
+        let mut statement = self.connection.prepare(&format!("PRAGMA table_info({table})"))?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(columns.iter().any(|name| name == column))
     }
 }
 
@@ -357,15 +462,14 @@ impl ClipboardIngestionGate {
 
 /// In-memory fuzzy index. It never touches SQLite.
 pub struct ClipboardSearch {
-    matcher: Nucleo<ClipboardEntry>,
-    last_query: String,
+    index: FuzzyIndex<ClipboardEntry>,
 }
 
 impl ClipboardSearch {
     #[must_use]
     pub fn new(entries: Vec<ClipboardEntry>) -> Self {
         let mut search = Self::new_with_notify(entries, Arc::new(|| {}));
-        search.settle(8);
+        search.index.settle(8);
         search
     }
 
@@ -374,50 +478,30 @@ impl ClipboardSearch {
         entries: Vec<ClipboardEntry>,
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let matcher = Nucleo::new(Config::DEFAULT, notify, Some(1), 1);
-        let mut search = Self { matcher, last_query: String::new() };
-        search.replace_entries(entries);
-        search
+        let mut index =
+            FuzzyIndex::new(Arc::new(|entry: &ClipboardEntry| entry.text.clone()), notify);
+        index.replace_items(entries);
+        Self { index }
     }
 
     pub fn replace_entries(&mut self, entries: Vec<ClipboardEntry>) {
-        let query = self.last_query.clone();
-        self.matcher.restart(true);
-        let injector = self.matcher.injector();
-        for entry in entries {
-            injector.push(entry, |entry, columns| {
-                columns[0] = entry.text.as_str().into();
-            });
-        }
-        self.matcher.pattern.reparse(0, &query, CaseMatching::Ignore, Normalization::Smart, false);
-        let _ = self.matcher.tick(0);
+        self.index.replace_items(entries);
     }
 
     pub fn set_query(&mut self, query: &str) {
-        let append = query.starts_with(&self.last_query);
-        self.matcher.pattern.reparse(0, query, CaseMatching::Ignore, Normalization::Smart, append);
-        self.last_query.clear();
-        self.last_query.push_str(query);
-        let _ = self.matcher.tick(0);
+        self.index.set_query(query);
     }
 
     #[must_use]
     pub fn tick(&mut self, timeout_millis: u64) -> bool {
-        self.matcher.tick(timeout_millis).changed
+        self.index.tick(timeout_millis)
     }
 
     #[must_use]
     pub fn results(&self, limit: usize) -> Vec<ClipboardEntry> {
-        let snapshot = self.matcher.snapshot();
-        let requested = u32::try_from(limit).unwrap_or(u32::MAX);
-        let count = requested.min(snapshot.matched_item_count());
-        let mut ranked: Vec<_> = snapshot
-            .matched_items(..count)
-            .enumerate()
-            .map(|(rank, item)| (rank, item.data.clone()))
-            .collect();
+        let mut ranked = self.index.matched(limit);
 
-        if self.last_query.is_empty() {
+        if self.index.query().is_empty() {
             ranked.sort_by(|(_, left), (_, right)| {
                 right
                     .pinned
@@ -444,25 +528,15 @@ impl ClipboardSearch {
 
     #[must_use]
     pub fn search_blocking(&mut self, query: &str, limit: usize) -> Vec<ClipboardEntry> {
-        self.set_query(query);
-        self.settle(8);
+        let _ = self.index.search_blocking(query, limit);
         self.results(limit)
-    }
-
-    fn settle(&mut self, timeout_millis: u64) {
-        for _ in 0..16 {
-            if !self.matcher.tick(timeout_millis).running {
-                break;
-            }
-        }
     }
 }
 
 /// # Errors
 /// Returns an error when LOCALAPPDATA is unavailable.
 pub fn default_database_path() -> Result<PathBuf, ClipboardError> {
-    let root = env::var_os("LOCALAPPDATA").ok_or(ClipboardError::MissingLocalAppData)?;
-    Ok(PathBuf::from(root).join("EskaisRun").join("eskaisrun.db"))
+    crate::storage::default_database_path().map_err(|_| ClipboardError::MissingLocalAppData)
 }
 
 #[must_use]
@@ -502,7 +576,7 @@ fn map_entry(row: &Row<'_>) -> rusqlite::Result<ClipboardEntry> {
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        env, fs,
         sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
         time::Instant,
     };
@@ -614,6 +688,79 @@ mod tests {
         assert!(gate.should_ingest("unrelated user copy"));
         assert!(!gate.should_ingest("chosen text"));
         assert!(gate.should_ingest("chosen text"));
+    }
+
+    #[test]
+    fn command_alias_and_usage_persist_without_touching_the_hotkey() -> Result<(), ClipboardError> {
+        let store = ClipboardStore::open_in_memory()?;
+        store.save_command_hotkey(
+            CommandId::ClipboardHistory,
+            &StoredCommandHotkey {
+                canonical: "CONTROL+Semicolon".to_owned(),
+                display: "Ctrl+Ñ".to_owned(),
+            },
+        )?;
+        store.save_command_alias(CommandId::ClipboardHistory, Some("cb"))?;
+        store.record_command_use(CommandId::ClipboardHistory, 4_200)?;
+
+        let state = store.command_state(CommandId::ClipboardHistory)?;
+        assert_eq!(state.alias.as_deref(), Some("cb"));
+        assert_eq!(state.use_count, 1);
+        assert_eq!(state.last_used_at, 4_200);
+        assert_eq!(
+            state.hotkey,
+            Some(StoredCommandHotkey {
+                canonical: "CONTROL+Semicolon".to_owned(),
+                display: "Ctrl+Ñ".to_owned(),
+            })
+        );
+
+        store.clear_command_hotkey(CommandId::ClipboardHistory)?;
+        let state = store.command_state(CommandId::ClipboardHistory)?;
+        assert_eq!(state.hotkey, None);
+        assert_eq!(state.alias.as_deref(), Some("cb"));
+
+        store.save_command_alias(CommandId::ClipboardHistory, None)?;
+        assert_eq!(store.command_state(CommandId::ClipboardHistory)?.alias, None);
+
+        let states = store.command_states()?;
+        assert_eq!(states.len(), BUILTIN_COMMANDS.len());
+        assert_eq!(states[0].0, CommandId::ClipboardHistory);
+        assert_eq!(states[0].1.use_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_command_config_migrates_hotkeys() -> Result<(), ClipboardError> {
+        let path = test_path();
+        {
+            let connection = Connection::open(&path)?;
+            connection.execute_batch(
+                "CREATE TABLE command_config (
+                   command_id TEXT PRIMARY KEY,
+                   hotkey_canonical TEXT NOT NULL,
+                   hotkey_display TEXT NOT NULL
+                 );
+                 INSERT INTO command_config VALUES ('clipboard-history', 'CONTROL+Semicolon', 'Ctrl+Ñ');",
+            )?;
+        }
+        {
+            let store = ClipboardStore::open(&path)?;
+            assert_eq!(
+                store.command_hotkey(CommandId::ClipboardHistory)?,
+                Some(StoredCommandHotkey {
+                    canonical: "CONTROL+Semicolon".to_owned(),
+                    display: "Ctrl+Ñ".to_owned(),
+                })
+            );
+            store.save_command_alias(CommandId::ClipboardHistory, Some("cb"))?;
+            assert_eq!(
+                store.command_state(CommandId::ClipboardHistory)?.alias.as_deref(),
+                Some("cb")
+            );
+        }
+        let _ = fs::remove_file(path);
+        Ok(())
     }
 
     #[test]

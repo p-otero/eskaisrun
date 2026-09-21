@@ -1,5 +1,7 @@
 #![allow(unsafe_code)]
 
+pub mod apps;
+
 use std::{
     collections::HashMap,
     mem::size_of,

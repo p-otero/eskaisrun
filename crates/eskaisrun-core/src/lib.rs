@@ -1,5 +1,7 @@
 //! Platform-agnostic launcher domain and interaction state.
 
+use std::fmt;
+
 /// Identifies the high-level source of a launcher result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -60,6 +62,116 @@ pub struct CommandDefinition {
     pub category: CommandCategory,
     pub icon: Option<&'static str>,
     pub target: CommandTarget,
+}
+
+/// Kind of Root Search item exposed on the shared launcher surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RootItemKind {
+    Application,
+    BuiltInCommand,
+}
+
+impl RootItemKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Application => "application",
+            Self::BuiltInCommand => "built-in-command",
+        }
+    }
+}
+
+/// Stable identity of a Root Search item across application index refreshes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RootItemKey {
+    pub kind: RootItemKind,
+    pub id: String,
+}
+
+impl RootItemKey {
+    #[must_use]
+    pub fn new(kind: RootItemKind, id: impl Into<String>) -> Self {
+        Self { kind, id: id.into() }
+    }
+}
+
+impl fmt::Display for RootItemKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.kind.as_str(), self.id)
+    }
+}
+
+/// Slot name used to register and persist an item's global shortcut.
+#[must_use]
+pub fn hotkey_slot(key: &RootItemKey) -> String {
+    format!("item:{}:{}", key.kind.as_str(), key.id)
+}
+
+/// Configuration actions offered from the Root Search action panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootConfigAction {
+    SetHotkey,
+    ClearHotkey,
+    SetAlias,
+    ClearAlias,
+}
+
+/// Actions shown in the Root Search action panel for a selected item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootItemAction {
+    Open,
+    RunAsAdministrator,
+    ShowInExplorer,
+    Configure(RootConfigAction),
+}
+
+impl RootItemAction {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::RunAsAdministrator => "Run as administrator",
+            Self::ShowInExplorer => "Show in Explorer",
+            Self::Configure(RootConfigAction::SetHotkey) => "Configure · Set Hotkey",
+            Self::Configure(RootConfigAction::ClearHotkey) => "Configure · Clear Hotkey",
+            Self::Configure(RootConfigAction::SetAlias) => "Configure · Set Alias",
+            Self::Configure(RootConfigAction::ClearAlias) => "Configure · Clear Alias",
+        }
+    }
+
+    #[must_use]
+    pub const fn shortcut(self) -> &'static str {
+        match self {
+            Self::RunAsAdministrator => "ctrl+enter",
+            Self::ShowInExplorer => "ctrl+shift+f",
+            Self::Open | Self::Configure(_) => "enter",
+        }
+    }
+}
+
+/// Action panel entries for a selected Root Search item.
+#[must_use]
+pub fn root_item_actions(
+    kind: RootItemKind,
+    has_alias: bool,
+    has_hotkey: bool,
+    supports_administrator_actions: bool,
+) -> Vec<RootItemAction> {
+    let mut actions = vec![RootItemAction::Open];
+    if kind == RootItemKind::Application && supports_administrator_actions {
+        actions.push(RootItemAction::RunAsAdministrator);
+        actions.push(RootItemAction::ShowInExplorer);
+    }
+
+    actions.push(RootItemAction::Configure(RootConfigAction::SetHotkey));
+    if has_hotkey {
+        actions.push(RootItemAction::Configure(RootConfigAction::ClearHotkey));
+    }
+    actions.push(RootItemAction::Configure(RootConfigAction::SetAlias));
+    if has_alias {
+        actions.push(RootItemAction::Configure(RootConfigAction::ClearAlias));
+    }
+    actions
 }
 
 /// Clipboard History is deliberately a command, not a Root Search provider.
@@ -245,6 +357,23 @@ impl LauncherState {
         }
     }
 
+    /// Leave the action panel without touching the active query.
+    pub fn close_actions(&mut self) {
+        if self.mode == LauncherMode::Actions {
+            self.mode = LauncherMode::Search;
+            self.selected_action = 0;
+        }
+    }
+
+    /// Keep the selection inside the currently visible result range.
+    pub fn clamp_result_selection(&mut self, result_count: usize) {
+        if result_count == 0 {
+            self.selected_result = 0;
+        } else {
+            self.selected_result = self.selected_result.min(result_count - 1);
+        }
+    }
+
     fn escape(&mut self) -> LauncherEffect {
         if self.mode == LauncherMode::Actions {
             self.mode = LauncherMode::Search;
@@ -300,6 +429,70 @@ mod tests {
             BUILTIN_COMMANDS[0].target,
             CommandTarget::View(LauncherViewId::ClipboardHistory)
         );
+    }
+
+    #[test]
+    fn root_item_keys_render_as_stable_strings() {
+        let key = RootItemKey::new(RootItemKind::Application, "Microsoft.WindowsTerminal");
+        assert_eq!(key.to_string(), "application:Microsoft.WindowsTerminal");
+        assert_eq!(hotkey_slot(&key), "item:application:Microsoft.WindowsTerminal");
+    }
+
+    #[test]
+    fn action_panel_splits_by_item_kind() {
+        let command_actions = root_item_actions(RootItemKind::BuiltInCommand, false, false, false);
+        assert_eq!(
+            command_actions,
+            vec![
+                RootItemAction::Open,
+                RootItemAction::Configure(RootConfigAction::SetHotkey),
+                RootItemAction::Configure(RootConfigAction::SetAlias),
+            ]
+        );
+
+        let packaged_actions = root_item_actions(RootItemKind::Application, true, true, false);
+        assert!(packaged_actions.iter().all(|action| !matches!(
+            action,
+            RootItemAction::RunAsAdministrator | RootItemAction::ShowInExplorer
+        )));
+        assert!(
+            packaged_actions.contains(&RootItemAction::Configure(RootConfigAction::ClearHotkey))
+        );
+        assert!(
+            packaged_actions.contains(&RootItemAction::Configure(RootConfigAction::ClearAlias))
+        );
+
+        let classic_actions = root_item_actions(RootItemKind::Application, true, true, true);
+        assert!(classic_actions.contains(&RootItemAction::RunAsAdministrator));
+        assert!(classic_actions.contains(&RootItemAction::ShowInExplorer));
+    }
+
+    #[test]
+    fn closing_actions_keeps_the_query_and_selection() {
+        let mut state = LauncherState::default();
+        state.dispatch(LauncherCommand::SetQuery("clip".into()), 3, 2);
+        state.dispatch(LauncherCommand::SelectNext, 3, 2);
+        state.dispatch(LauncherCommand::OpenActions, 3, 2);
+        state.close_actions();
+
+        assert_eq!(state.mode(), LauncherMode::Search);
+        assert_eq!(state.query(), "clip");
+        assert_eq!(state.selected_result(), 1);
+        assert_eq!(state.selected_action(), 0);
+    }
+
+    #[test]
+    fn result_selection_is_clamped_when_the_result_set_shrinks() {
+        let mut state = LauncherState::default();
+        state.dispatch(LauncherCommand::SelectNext, 5, 0);
+        state.dispatch(LauncherCommand::SelectNext, 5, 0);
+        state.dispatch(LauncherCommand::SelectNext, 5, 0);
+        assert_eq!(state.selected_result(), 3);
+
+        state.clamp_result_selection(2);
+        assert_eq!(state.selected_result(), 1);
+        state.clamp_result_selection(0);
+        assert_eq!(state.selected_result(), 0);
     }
 
     #[test]

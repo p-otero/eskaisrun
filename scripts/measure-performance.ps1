@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ExePath,
     [string]$OutputDir = "artifacts/perf",
+    [string]$LocalAppData = "",
     [int]$IdleSamples = 12,
     [int]$IdleIntervalMs = 250,
     [int]$ToggleCycles = 100,
@@ -52,12 +53,19 @@ if (-not (Test-Path $ExePath)) {
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 Get-Process eskaisrun -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
+if (-not $LocalAppData) {
+    $LocalAppData = Join-Path ([System.IO.Path]::GetFullPath($OutputDir)) "localappdata"
+}
+New-Item -ItemType Directory -Force -Path $LocalAppData | Out-Null
+
 $stderrPath = Join-Path $OutputDir "app-stderr.log"
 $stdoutPath = Join-Path $OutputDir "app-stdout.log"
 $startupWatch = [System.Diagnostics.Stopwatch]::StartNew()
 $previousHotkeyMode = [Environment]::GetEnvironmentVariable("ESKAISRUN_HOTKEY_MODE", "Process")
+$previousLocalAppData = [Environment]::GetEnvironmentVariable("LOCALAPPDATA", "Process")
 $processHotkeyMode = if ($HotkeyMode -eq "Test") { "test" } else { "default" }
 [Environment]::SetEnvironmentVariable("ESKAISRUN_HOTKEY_MODE", $processHotkeyMode, "Process")
+[Environment]::SetEnvironmentVariable("LOCALAPPDATA", $LocalAppData, "Process")
 try {
     $process = Start-Process `
         -FilePath $ExePath `
@@ -67,6 +75,7 @@ try {
 }
 finally {
     [Environment]::SetEnvironmentVariable("ESKAISRUN_HOTKEY_MODE", $previousHotkeyMode, "Process")
+    [Environment]::SetEnvironmentVariable("LOCALAPPDATA", $previousLocalAppData, "Process")
 }
 
 $handle = [IntPtr]::Zero
@@ -103,7 +112,8 @@ try {
 
         $readings += [pscustomobject]@{
             WorkingSetMb = $process.WorkingSet64 / 1MB
-            PrivateMb = $process.PrivateMemorySize64 / 1MB
+            WorkingSetPrivateMb = Get-EskaisRunWorkingSetPrivateMb -Process $process
+            CommitMb = $process.PrivateMemorySize64 / 1MB
             CpuPercent = $cpuPercent
         }
 
@@ -112,7 +122,8 @@ try {
     }
 
     $process.Refresh()
-    $privateBeforeTogglesMb = $process.PrivateMemorySize64 / 1MB
+    $commitBeforeTogglesMb = $process.PrivateMemorySize64 / 1MB
+    $workingSetPrivateBeforeTogglesMb = Get-EskaisRunWorkingSetPrivateMb -Process $process
 
     for ($i = 0; $i -lt $ToggleCycles; $i++) {
         Hide-EskaisRunWindow -Handle $handle
@@ -134,7 +145,8 @@ try {
     }
 
     $process.Refresh()
-    $privateAfterTogglesMb = $process.PrivateMemorySize64 / 1MB
+    $commitAfterTogglesMb = $process.PrivateMemorySize64 / 1MB
+    $workingSetPrivateAfterTogglesMb = Get-EskaisRunWorkingSetPrivateMb -Process $process
 }
 finally {
     if (-not $process.HasExited) {
@@ -157,7 +169,8 @@ foreach ($line in $logLines) {
 
 $workingSetAvg = ($readings.WorkingSetMb | Measure-Object -Average).Average
 $workingSetMax = ($readings.WorkingSetMb | Measure-Object -Maximum).Maximum
-$privateAvg = ($readings.PrivateMb | Measure-Object -Average).Average
+$workingSetPrivateAvg = ($readings.WorkingSetPrivateMb | Measure-Object -Average).Average
+$commitAvg = ($readings.CommitMb | Measure-Object -Average).Average
 $cpuAvg = ($readings.CpuPercent | Measure-Object -Average).Average
 $cpuMax = ($readings.CpuPercent | Measure-Object -Maximum).Maximum
 $binary = Get-Item $ExePath
@@ -184,7 +197,8 @@ $report = [ordered]@{
         interval_ms = $IdleIntervalMs
         working_set_avg_mb = [Math]::Round($workingSetAvg, 2)
         working_set_max_mb = [Math]::Round($workingSetMax, 2)
-        private_avg_mb = [Math]::Round($privateAvg, 2)
+        working_set_private_avg_mb = [Math]::Round($workingSetPrivateAvg, 2)
+        commit_avg_mb = [Math]::Round($commitAvg, 2)
         cpu_avg_percent = [Math]::Round($cpuAvg, 3)
         cpu_max_percent = [Math]::Round($cpuMax, 3)
     }
@@ -196,9 +210,15 @@ $report = [ordered]@{
         internal_native_show_p95_ms = $internalHotkeyP95
     }
     stability = [ordered]@{
-        private_before_toggles_mb = [Math]::Round($privateBeforeTogglesMb, 2)
-        private_after_toggles_mb = [Math]::Round($privateAfterTogglesMb, 2)
-        private_growth_mb = [Math]::Round($privateAfterTogglesMb - $privateBeforeTogglesMb, 2)
+        working_set_private_before_toggles_mb = [Math]::Round($workingSetPrivateBeforeTogglesMb, 2)
+        working_set_private_after_toggles_mb = [Math]::Round($workingSetPrivateAfterTogglesMb, 2)
+        working_set_private_growth_mb = [Math]::Round(
+            $workingSetPrivateAfterTogglesMb - $workingSetPrivateBeforeTogglesMb,
+            2
+        )
+        commit_before_toggles_mb = [Math]::Round($commitBeforeTogglesMb, 2)
+        commit_after_toggles_mb = [Math]::Round($commitAfterTogglesMb, 2)
+        commit_growth_mb = [Math]::Round($commitAfterTogglesMb - $commitBeforeTogglesMb, 2)
     }
     binary = [ordered]@{
         size_mb = [Math]::Round($binary.Length / 1MB, 2)

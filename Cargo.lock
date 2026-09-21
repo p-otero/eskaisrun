@@ -1654,10 +1654,13 @@ name = "eskaisrun"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "eskaisrun-core",
  "eskaisrun-platform",
  "eskaisrun-providers",
  "gpui-kit",
+ "gpui-kit-assets",
+ "image",
  "raw-window-handle",
 ]
 
@@ -1670,6 +1673,7 @@ name = "eskaisrun-platform"
 version = "0.1.0"
 dependencies = [
  "global-hotkey",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 

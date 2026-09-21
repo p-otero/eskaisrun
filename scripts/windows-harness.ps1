@@ -100,6 +100,21 @@ public static class EskaisRunNative
         KeyUp(VK_F12);
         KeyUp(VK_MENU);
     }
+
+    public static void SendChord(byte[] modifiers, ushort virtualKey)
+    {
+        foreach (byte modifier in modifiers)
+        {
+            KeyDown(modifier);
+        }
+
+        SendVirtualKey(virtualKey);
+
+        for (int index = modifiers.Length - 1; index >= 0; index--)
+        {
+            KeyUp(modifiers[index]);
+        }
+    }
 }
 "@
 }
@@ -157,6 +172,15 @@ function Send-EskaisRunTestHotkey {
     [EskaisRunNative]::SendAltF12()
 }
 
+function Send-EskaisRunChord {
+    param(
+        [Parameter(Mandatory = $true)][UInt16]$VirtualKey,
+        [byte[]]$Modifiers = @(0x11) # Ctrl by default
+    )
+
+    [EskaisRunNative]::SendChord($Modifiers, $VirtualKey)
+}
+
 function Hide-EskaisRunWindow {
     param([Parameter(Mandatory = $true)][IntPtr]$Handle)
 
@@ -167,6 +191,19 @@ function Test-EskaisRunWindowVisible {
     param([Parameter(Mandatory = $true)][IntPtr]$Handle)
 
     return [EskaisRunNative]::IsWindowVisible($Handle)
+}
+
+# Windows distinguishes the "Working Set - Private" performance counter from
+# private bytes (commit, `PrivateMemorySize64`). Read the counter by process id.
+function Get-EskaisRunWorkingSetPrivateMb {
+    param([Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process)
+
+    $counter = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfProc_Process `
+        -Filter "IDProcess = $($Process.Id)" -ErrorAction SilentlyContinue
+    if ($null -eq $counter) {
+        return $null
+    }
+    return [Math]::Round($counter.WorkingSetPrivate / 1MB, 2)
 }
 
 function Save-EskaisRunWindowScreenshot {

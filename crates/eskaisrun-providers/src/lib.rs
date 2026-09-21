@@ -1,6 +1,10 @@
 //! Search providers, persistence and provider adapters.
 
+pub mod applications;
 pub mod clipboard;
+pub mod nucleo_index;
+pub mod root_search;
+pub mod storage;
 
 use eskaisrun_core::ProviderKind;
 

@@ -12,11 +12,27 @@ use gpui_kit::{
     AppContext, Styled, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
     px, size, transparent_black,
 };
-use launcher::LauncherView;
-use runtime::{PlatformRuntime, UiRuntime, start_clipboard_worker};
+use launcher::{LauncherStartup, LauncherView};
+use runtime::{PlatformRuntime, UiRuntime, start_applications_worker, start_clipboard_worker};
 
 #[cfg(target_os = "windows")]
 use eskaisrun_platform::windows::LauncherHotkeyBinding;
+
+gpui_kit_assets::icon_assets!(
+    AppAssets,
+    [
+        AppWindow,
+        Clipboard,
+        ClipboardList,
+        ClipboardPaste,
+        Command,
+        Copy,
+        Pin,
+        PinOff,
+        Search,
+        Settings,
+    ]
+);
 
 #[cfg(target_os = "windows")]
 fn requested_hotkey_binding() -> Option<LauncherHotkeyBinding> {
@@ -31,7 +47,7 @@ fn requested_hotkey_binding() -> Option<LauncherHotkeyBinding> {
 fn main() {
     let startup_started = Instant::now();
     let native_hwnd = Arc::new(AtomicIsize::new(0));
-    let app = gpui_kit::application();
+    let app = gpui_kit::application().with_assets(AppAssets);
 
     app.run(move |cx| {
         gpui_kit::init(cx);
@@ -53,15 +69,24 @@ fn main() {
                 return;
             }
         };
+        let application_startup = match start_applications_worker(ui_events_tx.clone()) {
+            Ok(startup) => startup,
+            Err(error) => {
+                eprintln!("[startup] failed to initialize the application index: {error}");
+                return;
+            }
+        };
 
         #[cfg(target_os = "windows")]
         {
             match PlatformRuntime::start(
                 clipboard_startup.worker.clone(),
+                application_startup.worker.clone(),
                 ui_events_tx,
                 Arc::clone(&native_hwnd),
                 requested_hotkey_binding(),
-                clipboard_startup.command_hotkey.as_ref(),
+                &clipboard_startup.command_states,
+                &application_startup.hotkeys,
             ) {
                 Ok(runtime) => cx.set_global(runtime),
                 Err(error) => {
@@ -81,8 +106,10 @@ fn main() {
 
         let hwnd_for_window = Arc::clone(&native_hwnd);
         let initial_clipboard = clipboard_startup.entries;
-        let command_hotkey = clipboard_startup.command_hotkey;
+        let command_states = clipboard_startup.command_states;
+        let initial_applications = application_startup.entries;
         let clipboard_worker = clipboard_startup.worker;
+        let applications_worker = application_startup.worker;
 
         cx.spawn(async move |cx| {
             let result = cx.open_window(window_options, move |window, cx| {
@@ -95,9 +122,16 @@ fn main() {
                         cx,
                         hwnd_for_window.as_ref(),
                         startup_started,
-                        initial_clipboard,
-                        UiRuntime { events: ui_events_rx, worker: clipboard_worker },
-                        command_hotkey,
+                        LauncherStartup {
+                            initial_clipboard,
+                            initial_applications,
+                            command_states,
+                            runtime: UiRuntime {
+                                events: ui_events_rx,
+                                worker: clipboard_worker,
+                                applications: applications_worker,
+                            },
+                        },
                     )
                 });
 
