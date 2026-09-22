@@ -2,8 +2,14 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+    paths:
+      - "Cargo.toml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,19 +20,68 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Resolve release version
+        id: release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          $match = [regex]::Match(
+              $cargo,
+              '(?ms)^\[workspace\.package\]\s*.*?^version\s*=\s*"([^"]+)"'
+          )
+          if (-not $match.Success) {
+              throw "Could not resolve [workspace.package].version from Cargo.toml"
+          }
+
+          $version = $match.Groups[1].Value
+          $expectedTag = "v$version"
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") {
+              $env:GITHUB_REF_NAME
+          }
+          else {
+              $expectedTag
+          }
+
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $tag -ne $expectedTag) {
+              throw "Tag '$tag' does not match Cargo.toml version '$expectedTag'"
+          }
+
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          $exists = $LASTEXITCODE -eq 0
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "should_release=$((-not $exists).ToString().ToLowerInvariant())" |
+              Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          if ($exists) {
+              Write-Host "Release $tag already exists; nothing to publish."
+          }
+          else {
+              Write-Host "Release $tag will be published from $env:GITHUB_SHA."
+          }
+
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.release.outputs.should_release == 'true'
 
       - name: Build
+        if: steps.release.outputs.should_release == 'true'
         run: cargo build --release --locked -p eskaisrun
 
       - name: Checksum
+        if: steps.release.outputs.should_release == 'true'
         shell: pwsh
         run: |
           $hash = (Get-FileHash target/release/eskaisrun.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  eskaisrun.exe" | Set-Content target/release/eskaisrun.exe.sha256
 
       - name: Publish GitHub Release
+        if: steps.release.outputs.should_release == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME target/release/eskaisrun.exe target/release/eskaisrun.exe.sha256 --generate-notes
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          gh release create $env:RELEASE_TAG target/release/eskaisrun.exe target/release/eskaisrun.exe.sha256 --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "EskaisRun $env:RELEASE_TAG" --generate-notes
