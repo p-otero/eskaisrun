@@ -6,9 +6,6 @@ on:
       - main
     tags:
       - "v*"
-    paths:
-      - "Cargo.toml"
-      - ".github/workflows/release.yml"
   workflow_dispatch:
 
 permissions:
@@ -21,7 +18,7 @@ concurrency:
 jobs:
   windows:
     runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     defaults:
       run:
@@ -73,10 +70,13 @@ jobs:
               $existingAssets = @($release.assets | ForEach-Object { $_.name })
           }
           $missingAssets = @($requiredAssets | Where-Object { $existingAssets -notcontains $_ })
-          $shouldPublish = ($null -eq $release) -or ($missingAssets.Count -gt 0)
+          $releaseExists = $null -ne $release
+          $shouldPublish = (-not $releaseExists) -or ($missingAssets.Count -gt 0)
 
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "release_exists=$($releaseExists.ToString().ToLowerInvariant())" |
+              Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "should_release=$($shouldPublish.ToString().ToLowerInvariant())" |
               Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
@@ -99,6 +99,16 @@ jobs:
       - name: Ensure Rust toolchain
         if: steps.release.outputs.should_release == 'true'
         run: ./scripts/ensure-rust-toolchain.ps1
+
+      # A partial release is resumed by a later push; build from its tag so the
+      # published assets always match the tag, not the resuming commit.
+      - name: Check out release tag
+        if: steps.release.outputs.should_release == 'true' && steps.release.outputs.release_exists == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          git fetch origin "refs/tags/$env:RELEASE_TAG" --depth=1
+          git checkout --detach FETCH_HEAD
 
       - name: Build
         if: steps.release.outputs.should_release == 'true'
@@ -166,13 +176,23 @@ jobs:
               }
               $name = [uri]::EscapeDataString($leafName)
               $uploadUri = "${uploadBase}?name=$name"
-              $null = Invoke-RestMethod `
-                  -Uri $uploadUri `
-                  -Headers $headers `
-                  -Method Post `
-                  -InFile $asset.Path `
-                  -ContentType $asset.ContentType
-              Write-Host "Uploaded $leafName"
+              for ($attempt = 1; $attempt -le 3; $attempt++) {
+                  try {
+                      $null = Invoke-RestMethod `
+                          -Uri $uploadUri `
+                          -Headers $headers `
+                          -Method Post `
+                          -InFile $asset.Path `
+                          -ContentType $asset.ContentType
+                      Write-Host "Uploaded $leafName"
+                      break
+                  }
+                  catch {
+                      if ($attempt -eq 3) { throw }
+                      Write-Host "Upload of $leafName failed (attempt $attempt): $($_.Exception.Message)"
+                      Start-Sleep -Seconds (5 * $attempt)
+                  }
+              }
           }
 
           Write-Host "Published $($release.html_url)"
