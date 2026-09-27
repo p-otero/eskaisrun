@@ -110,6 +110,19 @@ jobs:
           git fetch origin "refs/tags/$env:RELEASE_TAG" --depth=1
           git checkout --detach FETCH_HEAD
 
+          # The workflow definition always comes from the pushed commit, but the
+          # tree comes from the tag; a tag older than the pipeline can lack inputs
+          # the current steps expect, so fail with the actual cause instead of a
+          # missing-script error.
+          foreach ($input in @(
+              "scripts/verify-gui-subsystem.ps1",
+              "installer/eskaisrun.iss"
+          )) {
+              if (-not (Test-Path -LiteralPath $input)) {
+                  throw "Release tag $env:RELEASE_TAG does not contain '$input'. The tag predates the current release pipeline; bump [workspace.package].version in Cargo.toml and push to main to publish a new release."
+              }
+          }
+
       - name: Build
         if: steps.release.outputs.should_release == 'true'
         run: cargo build --release --locked -p eskaisrun
@@ -135,25 +148,42 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
-          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
-          if ([string]::IsNullOrEmpty($iscc)) {
-              $candidate = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
-              if (Test-Path -LiteralPath $candidate) { $iscc = $candidate }
+          function Find-Iscc {
+              $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+              if ($null -ne $command) { return $command.Source }
+
+              # winget installs Inno Setup per-machine or per-user depending on
+              # the elevation of the runner process, so both roots must be probed.
+              foreach ($candidate in @(
+                  (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+                  (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+              )) {
+                  if (Test-Path -LiteralPath $candidate) { return $candidate }
+              }
+              return $null
           }
+
+          $iscc = Find-Iscc
           if ([string]::IsNullOrEmpty($iscc)) {
               Write-Host "Inno Setup not found; installing JRSoftware.InnoSetup."
               winget install --id JRSoftware.InnoSetup -e --silent --accept-package-agreements --accept-source-agreements
-              $candidate = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
-              if (Test-Path -LiteralPath $candidate) { $iscc = $candidate }
+              $iscc = Find-Iscc
           }
           if ([string]::IsNullOrEmpty($iscc)) {
               throw "Inno Setup compiler (ISCC.exe) is unavailable."
           }
 
           $source = Join-Path $env:CARGO_TARGET_DIR "release\eskaisrun.exe"
-          & $iscc "/DAppVersion=$env:RELEASE_VERSION" "/DSourceExe=$source" "installer\eskaisrun.iss"
-          if ($LASTEXITCODE -ne 0) {
-              throw "Inno Setup failed with exit code $LASTEXITCODE."
+          # EndUpdateResource on the freshly built Setup stub is known to fail
+          # intermittently when antivirus scans the output folder, so retry.
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+              & $iscc "/DAppVersion=$env:RELEASE_VERSION" "/DSourceExe=$source" "installer\eskaisrun.iss"
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($attempt -eq 3) {
+                  throw "Inno Setup failed with exit code $LASTEXITCODE."
+              }
+              Write-Host "Inno Setup failed (attempt $attempt) with exit code $LASTEXITCODE; retrying."
+              Start-Sleep -Seconds (5 * $attempt)
           }
 
           $installer = Join-Path $env:GITHUB_WORKSPACE "dist\EskaisRun-$env:RELEASE_VERSION-setup.exe"
