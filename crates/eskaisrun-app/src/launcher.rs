@@ -21,13 +21,14 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, StyledExt as _, h_flex,
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
-    KeyBinding, KeyDownEvent, Keystroke, ParentElement, Render, RenderImage, SharedString, Styled,
-    Subscription, Window, actions, div, img, px,
+    KeyBinding, KeyDownEvent, Keystroke, ParentElement, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, actions, div, img, px,
 };
 use gpui_kit_assets::IconName;
 
@@ -46,12 +47,16 @@ pub struct LauncherStartup {
 
 #[cfg(target_os = "windows")]
 use eskaisrun_platform::windows::{
-    hide_window, restore_foreground_and_paste, write_clipboard_text,
+    hide_window, restore_foreground_and_paste, show_window, write_clipboard_text,
 };
 #[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 const KEY_CONTEXT: &str = "EskaisRun";
+/// Shortcuts that open the Action Panel. `Ctrl+K` matches Raycast; `Tab` stays
+/// for compatibility. Both bind to the same `ShowActions` action so keyboard and
+/// pointer input share one code path.
+const ACTION_PANEL_SHORTCUTS: [&str; 2] = ["tab", "ctrl-k"];
 const CLIPBOARD_RESULT_LIMIT: usize = 500;
 const ROOT_RESULT_LIMIT: usize = 100;
 const ICON_SIZE: f32 = 24.0;
@@ -127,14 +132,21 @@ enum RowAvatar {
 }
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
+    let mut bindings = vec![
         KeyBinding::new("down", MoveDown, Some(KEY_CONTEXT)),
         KeyBinding::new("up", MoveUp, Some(KEY_CONTEXT)),
-        KeyBinding::new("tab", ShowActions, Some(KEY_CONTEXT)),
         KeyBinding::new("escape", Cancel, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-enter", RunAsAdministrator, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-f", ShowInExplorer, Some(KEY_CONTEXT)),
-    ]);
+    ];
+    bindings.extend(action_panel_key_bindings());
+    cx.bind_keys(bindings);
+}
+
+fn action_panel_key_bindings() -> impl Iterator<Item = KeyBinding> {
+    ACTION_PANEL_SHORTCUTS
+        .into_iter()
+        .map(|shortcut| KeyBinding::new(shortcut, ShowActions, Some(KEY_CONTEXT)))
 }
 
 pub struct LauncherView {
@@ -293,6 +305,10 @@ impl LauncherView {
                 if previous_foreground.is_some() {
                     self.previous_foreground = previous_foreground;
                 }
+                #[cfg(target_os = "windows")]
+                if let Some(hwnd) = self.native_hwnd {
+                    show_window(hwnd);
+                }
                 self.recording_hotkey = None;
                 self.alias_editing = None;
                 self.state.reset_for_root_show();
@@ -304,11 +320,19 @@ impl LauncherView {
                 if previous_foreground.is_some() {
                     self.previous_foreground = previous_foreground;
                 }
+                #[cfg(target_os = "windows")]
+                if let Some(hwnd) = self.native_hwnd {
+                    show_window(hwnd);
+                }
                 self.recording_hotkey = None;
                 self.alias_editing = None;
                 self.state.open_view(view, ViewOrigin::DirectHotkey);
                 self.refresh_active_view(window, cx);
                 self.sync_input(window, cx);
+            }
+            AppEvent::Quit => {
+                cx.quit();
+                return;
             }
             AppEvent::Status(status) => {
                 self.status = status.into();
@@ -491,7 +515,20 @@ impl LauncherView {
         }
     }
 
-    fn dispatch(&mut self, command: LauncherCommand, window: &mut Window, cx: &mut Context<Self>) {
+    fn action_hint_visible(&self) -> bool {
+        should_show_action_hint(
+            self.state.active_view(),
+            self.state.mode(),
+            self.root_results.len(),
+        )
+    }
+
+    fn dispatch(
+        &mut self,
+        command: LauncherCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> LauncherEffect {
         let result_count = self.visible_count();
         let action_count = self.action_count();
         let effect = self.state.dispatch(command, result_count, action_count);
@@ -519,6 +556,7 @@ impl LauncherView {
 
         self.refresh_active_view(window, cx);
         cx.notify();
+        effect
     }
 
     fn execute_primary(
@@ -846,6 +884,12 @@ impl LauncherView {
     }
 
     fn on_show_actions(&mut self, _: &ShowActions, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_actions(window, cx);
+    }
+
+    /// Single entry point for the Action Panel, shared by `Tab`, `Ctrl+K` and the
+    /// clickable footer hint.
+    fn request_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.recording_hotkey.is_none() && self.alias_editing.is_none() {
             self.dispatch(LauncherCommand::OpenActions, window, cx);
         }
@@ -891,12 +935,26 @@ impl LauncherView {
             return;
         }
 
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let modifiers = event.keystroke.modifiers;
+        if key == "backspace"
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.platform
+        {
+            let effect = self.dispatch(LauncherCommand::NavigateBack, window, cx);
+            if effect != LauncherEffect::None {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if self.state.active_view() != LauncherViewId::ClipboardHistory {
             return;
         }
 
-        let key = event.keystroke.key.to_ascii_lowercase();
-        let modifiers = event.keystroke.modifiers;
         if modifiers.control && !modifiers.alt && !modifiers.platform {
             match key.as_str() {
                 "c" => {
@@ -1031,6 +1089,8 @@ impl LauncherView {
         let selected = self.state.selected_result().min(self.root_results.len().saturating_sub(1));
         v_flex()
             .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
             .p_2()
             .gap_1()
             .children(self.root_results.iter().enumerate().map(|(position, item)| {
@@ -1060,6 +1120,8 @@ impl LauncherView {
             self.state.selected_result().min(self.clipboard_results.len().saturating_sub(1));
         v_flex()
             .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
             .p_2()
             .gap_1()
             .children(self.clipboard_results.iter().enumerate().map(|(position, entry)| {
@@ -1125,6 +1187,8 @@ impl LauncherView {
 
         v_flex()
             .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
             .p_2()
             .gap_1()
             .child(
@@ -1265,17 +1329,18 @@ impl Render for LauncherView {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(self.status.clone())
-                    .child(
-                        h_flex()
+                    .child({
+                        let mut hints = h_flex()
                             .gap_2()
                             .items_center()
                             .child(kbd("up"))
                             .child(kbd("down"))
-                            .child("Navigate")
-                            .child(kbd("tab"))
-                            .child("Actions")
-                            .child(kbd("escape")),
-                    ),
+                            .child("Navigate");
+                        if self.action_hint_visible() {
+                            hints = hints.child(actions_hint(cx));
+                        }
+                        hints.child(kbd("escape"))
+                    }),
             )
     }
 }
@@ -1575,6 +1640,32 @@ fn kbd(shortcut: &str) -> Kbd {
     Kbd::new(keystroke)
 }
 
+/// The Action Panel hint only makes sense on Root Search with a visible
+/// selection and while the panel is closed.
+fn should_show_action_hint(view: LauncherViewId, mode: LauncherMode, result_count: usize) -> bool {
+    view == LauncherViewId::RootSearch && mode == LauncherMode::Search && result_count > 0
+}
+
+fn actions_hint(cx: &mut Context<LauncherView>) -> AnyElement {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .px_2()
+        .py_1()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(cx.theme().border.alpha(0.30))
+        .bg(cx.theme().secondary.alpha(0.34))
+        .id("actions-hint")
+        .tooltip(|window, cx| Tooltip::new("Open actions").build(window, cx))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.request_actions(window, cx);
+        }))
+        .child("Actions")
+        .child(kbd("ctrl-k"))
+        .into_any_element()
+}
+
 fn clipboard_subtitle(entry: &ClipboardEntry) -> String {
     let age = epoch_millis().saturating_sub(entry.last_used_at);
     let recency = if age < 60_000 {
@@ -1806,5 +1897,32 @@ mod tests {
         assert_eq!(command_for_key(&key), Some(CommandId::ClipboardHistory));
         let application = RootItemKey::new(RootItemKind::Application, "clipboard-history");
         assert_eq!(command_for_key(&application), None);
+    }
+
+    #[test]
+    fn action_panel_shortcuts_are_tab_and_ctrl_k() {
+        assert_eq!(ACTION_PANEL_SHORTCUTS, ["tab", "ctrl-k"]);
+        assert!(Keystroke::parse(ACTION_PANEL_SHORTCUTS[0]).is_ok());
+        assert!(Keystroke::parse(ACTION_PANEL_SHORTCUTS[1]).is_ok());
+    }
+
+    #[test]
+    fn tab_and_ctrl_k_bind_the_same_show_actions_action() {
+        let bindings: Vec<KeyBinding> = action_panel_key_bindings().collect();
+        assert_eq!(bindings.len(), ACTION_PANEL_SHORTCUTS.len());
+        let action = bindings[0].action().name();
+        assert!(bindings.iter().all(|binding| binding.action().name() == action));
+    }
+
+    #[test]
+    fn action_hint_only_shows_on_root_search_with_a_selection() {
+        assert!(should_show_action_hint(LauncherViewId::RootSearch, LauncherMode::Search, 1));
+        assert!(!should_show_action_hint(LauncherViewId::RootSearch, LauncherMode::Search, 0));
+        assert!(!should_show_action_hint(LauncherViewId::RootSearch, LauncherMode::Actions, 1));
+        assert!(!should_show_action_hint(
+            LauncherViewId::ClipboardHistory,
+            LauncherMode::Search,
+            1
+        ));
     }
 }

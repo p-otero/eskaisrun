@@ -64,7 +64,7 @@ jobs:
               if ($statusCode -ne 404) { throw }
           }
 
-          $requiredAssets = @("eskaisrun.exe", "eskaisrun.exe.sha256")
+          $requiredAssets = @("eskaisrun.exe", "eskaisrun.exe.sha256", "EskaisRun-$version-setup.exe")
           $existingAssets = @()
           if ($null -ne $release) {
               $existingAssets = @($release.assets | ForEach-Object { $_.name })
@@ -124,6 +124,44 @@ jobs:
           "RELEASE_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "RELEASE_CHECKSUM=$checksum" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Verify GUI subsystem
+        if: steps.release.outputs.should_release == 'true'
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR "release\eskaisrun.exe"
+          ./scripts/verify-gui-subsystem.ps1 -Exe $exe
+
+      - name: Build installer
+        if: steps.release.outputs.should_release == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if ([string]::IsNullOrEmpty($iscc)) {
+              $candidate = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+              if (Test-Path -LiteralPath $candidate) { $iscc = $candidate }
+          }
+          if ([string]::IsNullOrEmpty($iscc)) {
+              Write-Host "Inno Setup not found; installing JRSoftware.InnoSetup."
+              winget install --id JRSoftware.InnoSetup -e --silent --accept-package-agreements --accept-source-agreements
+              $candidate = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+              if (Test-Path -LiteralPath $candidate) { $iscc = $candidate }
+          }
+          if ([string]::IsNullOrEmpty($iscc)) {
+              throw "Inno Setup compiler (ISCC.exe) is unavailable."
+          }
+
+          $source = Join-Path $env:CARGO_TARGET_DIR "release\eskaisrun.exe"
+          & $iscc "/DAppVersion=$env:RELEASE_VERSION" "/DSourceExe=$source" "installer\eskaisrun.iss"
+          if ($LASTEXITCODE -ne 0) {
+              throw "Inno Setup failed with exit code $LASTEXITCODE."
+          }
+
+          $installer = Join-Path $env:GITHUB_WORKSPACE "dist\EskaisRun-$env:RELEASE_VERSION-setup.exe"
+          if (-not (Test-Path -LiteralPath $installer)) {
+              throw "Expected installer was not produced: $installer"
+          }
+          "RELEASE_INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Publish GitHub Release
         if: steps.release.outputs.should_release == 'true'
         env:
@@ -167,7 +205,8 @@ jobs:
           $existingAssets = @($release.assets | ForEach-Object { $_.name })
           foreach ($asset in @(
               @{ Path = $env:RELEASE_EXE; ContentType = "application/octet-stream" },
-              @{ Path = $env:RELEASE_CHECKSUM; ContentType = "text/plain" }
+              @{ Path = $env:RELEASE_CHECKSUM; ContentType = "text/plain" },
+              @{ Path = $env:RELEASE_INSTALLER; ContentType = "application/octet-stream" }
           )) {
               $leafName = Split-Path $asset.Path -Leaf
               if ($existingAssets -contains $leafName) {

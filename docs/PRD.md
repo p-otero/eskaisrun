@@ -296,6 +296,15 @@ Validate visual hierarchy and keyboard model before native implementation.
 
 At this point EskaisRun should already be useful daily.
 
+### M2c — Windows application lifecycle
+
+- release builds are GUI applications without a console window
+- resident process with explicit launcher hide/show semantics
+- system tray (Open, Start with Windows, Quit)
+- single instance with a native activation signal
+- per-user Start with Windows registration (no service, no elevation)
+- per-user installer that preserves user state across upgrades
+
 ### M3 — KeePass
 
 - secret provider spike

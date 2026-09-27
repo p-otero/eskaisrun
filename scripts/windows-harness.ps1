@@ -30,6 +30,12 @@ public static class EskaisRunNative
     public static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
@@ -148,8 +154,20 @@ function Wait-EskaisRunWindow {
 function Set-EskaisRunForeground {
     param([Parameter(Mandatory = $true)][IntPtr]$Handle)
 
-    [void][EskaisRunNative]::SetForegroundWindow($Handle)
-    Start-Sleep -Milliseconds 120
+    # A background process cannot always take the foreground on the first
+    # attempt, so retry until Windows reports our window as foreground. Without
+    # this, `CopyFromScreen` captures whatever window covers the launcher.
+    [void][EskaisRunNative]::ShowWindow($Handle, 9) # SW_RESTORE
+    [void][EskaisRunNative]::BringWindowToTop($Handle)
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        [void][EskaisRunNative]::SetForegroundWindow($Handle)
+        if ([EskaisRunNative]::GetForegroundWindow() -eq $Handle) {
+            break
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    Start-Sleep -Milliseconds 150
 }
 
 function Send-EskaisRunText {

@@ -203,6 +203,7 @@ pub enum LauncherCommand {
     Execute,
     OpenActions,
     Escape,
+    NavigateBack,
 }
 
 /// Side effects that the shell must perform outside the pure state machine.
@@ -354,6 +355,7 @@ impl LauncherState {
                 LauncherEffect::None
             }
             LauncherCommand::Escape => self.escape(),
+            LauncherCommand::NavigateBack => self.navigate_back(),
         }
     }
 
@@ -371,6 +373,30 @@ impl LauncherState {
             self.selected_result = 0;
         } else {
             self.selected_result = self.selected_result.min(result_count - 1);
+        }
+    }
+
+    /// `Backspace` navigation over dedicated views.
+    ///
+    /// With a non-empty query the key belongs to the text input, so navigation
+    /// reports no effect and the shell leaves the keystroke untouched. With an
+    /// empty query it pops the current dedicated view back to the view that
+    /// opened it, which keeps future views reusable without special cases.
+    fn navigate_back(&mut self) -> LauncherEffect {
+        if !self.query().is_empty() {
+            return LauncherEffect::None;
+        }
+
+        match (self.active_view, self.view_origin) {
+            (LauncherViewId::RootSearch, _) => LauncherEffect::None,
+            (_, ViewOrigin::DirectHotkey) => LauncherEffect::Hide,
+            (LauncherViewId::ClipboardHistory, ViewOrigin::RootSearch) => {
+                self.active_view = LauncherViewId::RootSearch;
+                self.mode = LauncherMode::Search;
+                self.selected_result = 0;
+                self.selected_action = 0;
+                LauncherEffect::ViewChanged(LauncherViewId::RootSearch)
+            }
         }
     }
 
@@ -521,6 +547,23 @@ mod tests {
     }
 
     #[test]
+    fn open_actions_is_shared_by_commands_and_applications() {
+        // Built-in commands expose three actions, applications expose their own
+        // set; both open the panel through the same command and transition.
+        for action_count in [3, 5] {
+            let mut state = LauncherState::default();
+
+            assert_eq!(
+                state.dispatch(LauncherCommand::OpenActions, 1, action_count),
+                LauncherEffect::None
+            );
+            assert_eq!(state.mode(), LauncherMode::Actions);
+            assert_eq!(state.selected_result(), 0);
+            assert_eq!(state.selected_action(), 0);
+        }
+    }
+
+    #[test]
     fn root_escape_steps_back_before_hiding() {
         let mut state = LauncherState::default();
         state.dispatch(LauncherCommand::SetQuery("clipboard".into()), 1, 2);
@@ -569,5 +612,45 @@ mod tests {
             state.dispatch(LauncherCommand::Escape, 3, 3),
             LauncherEffect::ViewChanged(LauncherViewId::RootSearch)
         );
+    }
+
+    #[test]
+    fn backspace_with_empty_clipboard_query_returns_to_root() {
+        let mut state = LauncherState::default();
+        state.open_view(LauncherViewId::ClipboardHistory, ViewOrigin::RootSearch);
+
+        let effect = state.dispatch(LauncherCommand::NavigateBack, 4, 3);
+        assert_eq!(effect, LauncherEffect::ViewChanged(LauncherViewId::RootSearch));
+        assert_eq!(state.active_view(), LauncherViewId::RootSearch);
+        assert_eq!(state.query(), "");
+    }
+
+    #[test]
+    fn backspace_with_text_does_not_navigate() {
+        let mut state = LauncherState::default();
+        state.open_view(LauncherViewId::ClipboardHistory, ViewOrigin::RootSearch);
+        state.dispatch(LauncherCommand::SetQuery("docker".into()), 4, 3);
+
+        let effect = state.dispatch(LauncherCommand::NavigateBack, 4, 3);
+        assert_eq!(effect, LauncherEffect::None);
+        assert_eq!(state.active_view(), LauncherViewId::ClipboardHistory);
+        assert_eq!(state.query(), "docker");
+    }
+
+    #[test]
+    fn backspace_hides_a_direct_hotkey_view() {
+        let mut state = LauncherState::default();
+        state.open_view(LauncherViewId::ClipboardHistory, ViewOrigin::DirectHotkey);
+
+        assert_eq!(state.dispatch(LauncherCommand::NavigateBack, 4, 3), LauncherEffect::Hide);
+        assert_eq!(state.active_view(), LauncherViewId::ClipboardHistory);
+    }
+
+    #[test]
+    fn backspace_on_root_has_no_effect() {
+        let mut state = LauncherState::default();
+
+        assert_eq!(state.dispatch(LauncherCommand::NavigateBack, 4, 3), LauncherEffect::None);
+        assert_eq!(state.active_view(), LauncherViewId::RootSearch);
     }
 }

@@ -39,13 +39,14 @@ $screenshots = @()
 try {
     $handle = Wait-EskaisRunWindow -Process $process
     Set-EskaisRunForeground -Handle $handle
-    Start-Sleep -Milliseconds 350
+    Start-Sleep -Milliseconds 900
 
     $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "01-default.png")
     $screenshots += [pscustomobject]@{ Name = "default"; File = "01-default.png"; Width = $capture.Width; Height = $capture.Height }
 
     # Clipboard History is the first Root Search command. Open it directly so
     # the visual evidence proves it is a dedicated view rather than a root item list.
+    Set-EskaisRunForeground -Handle $handle
     Send-EskaisRunKey -VirtualKey 0x0D # Enter
     Start-Sleep -Milliseconds 250
     $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "02-clipboard-history.png")
@@ -78,6 +79,15 @@ try {
     Start-Sleep -Milliseconds 250
     $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "06-actions.png")
     $screenshots += [pscustomobject]@{ Name = "actions"; File = "06-actions.png"; Width = $capture.Width; Height = $capture.Height }
+
+    Send-EskaisRunKey -VirtualKey 0x1B # Escape: close actions
+    Start-Sleep -Milliseconds 150
+
+    # M2c: Ctrl+K opens the same Action Panel as Tab.
+    Send-EskaisRunChord -VirtualKey 0x4B -Modifiers @(0x11) # Ctrl+K
+    Start-Sleep -Milliseconds 250
+    $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "06b-actions-ctrl-k.png")
+    $screenshots += [pscustomobject]@{ Name = "actions-ctrl-k"; File = "06b-actions-ctrl-k.png"; Width = $capture.Width; Height = $capture.Height }
 
     Send-EskaisRunKey -VirtualKey 0x1B # Escape: close actions
     Start-Sleep -Milliseconds 150

@@ -28,6 +28,8 @@ use gpui_kit::{Global, RenderImage};
 use image::{Frame, ImageFormat};
 
 #[cfg(target_os = "windows")]
+use eskaisrun_platform::windows::tray::Tray;
+#[cfg(target_os = "windows")]
 use eskaisrun_platform::windows::{
     ClipboardListener, HotkeyRegistry, LauncherHotkeyBinding, foreground_window, hide_window,
     show_window, toggle_window,
@@ -48,6 +50,7 @@ pub enum AppEvent {
     CommandState { command: CommandId, state: CommandState },
     ActivateRoot { previous_foreground: Option<isize> },
     ActivateView { view: LauncherViewId, previous_foreground: Option<isize> },
+    Quit,
     Status(String),
 }
 
@@ -80,6 +83,7 @@ impl std::fmt::Debug for AppEvent {
                 .field("view", view)
                 .field("previous_foreground", previous_foreground)
                 .finish(),
+            Self::Quit => f.write_str("Quit"),
             Self::Status(status) => f.debug_tuple("Status").field(status).finish(),
         }
     }
@@ -746,10 +750,44 @@ fn platform_target(target: &LaunchTarget) -> eskaisrun_platform::windows::apps::
     }
 }
 
+/// Show the resident launcher and ask the UI to reset to Root Search.
+#[cfg(target_os = "windows")]
+pub fn activate_root(native_hwnd: &AtomicIsize, ui_events: &Sender<AppEvent>) {
+    let hwnd = native_hwnd.load(Ordering::Acquire);
+    let previous_foreground =
+        if hwnd == 0 { None } else { foreground_window().filter(|handle| *handle != hwnd) };
+    if hwnd != 0 {
+        show_window(hwnd);
+    }
+    let _ = ui_events.try_send(AppEvent::ActivateRoot { previous_foreground });
+}
+
+#[cfg(target_os = "windows")]
+fn start_tray(native_hwnd: &Arc<AtomicIsize>, ui_events: &Sender<AppEvent>) -> Option<Tray> {
+    let open_hwnd = Arc::clone(native_hwnd);
+    let open_events = ui_events.clone();
+    let quit_events = ui_events.clone();
+
+    match Tray::start(
+        move || activate_root(&open_hwnd, &open_events),
+        move || {
+            let _ = quit_events.try_send(AppEvent::Quit);
+        },
+    ) {
+        Ok(tray) => Some(tray),
+        Err(error) => {
+            let _ =
+                ui_events.try_send(AppEvent::Status(format!("System tray unavailable: {error}")));
+            None
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub struct PlatformRuntime {
     hotkeys: HotkeyRegistry,
     _clipboard_listener: ClipboardListener,
+    _tray: Option<Tray>,
     worker: ClipboardWorker,
     applications: ApplicationsWorker,
     ui_events: Sender<AppEvent>,
@@ -783,6 +821,7 @@ impl PlatformRuntime {
         let mut runtime = Self {
             hotkeys: HotkeyRegistry::new()?,
             _clipboard_listener: clipboard_listener,
+            _tray: start_tray(&native_hwnd, &ui_events),
             worker,
             applications,
             ui_events,
@@ -1101,5 +1140,19 @@ mod tests {
             );
         }
         let _ = producer.join();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn activate_root_asks_the_ui_to_show_root_search() {
+        let hwnd = AtomicIsize::new(0);
+        let (sender, receiver) = async_channel::bounded::<AppEvent>(4);
+
+        activate_root(&hwnd, &sender);
+
+        assert!(matches!(
+            receiver.try_recv().ok(),
+            Some(AppEvent::ActivateRoot { previous_foreground: None })
+        ));
     }
 }

@@ -1,6 +1,9 @@
 #![allow(unsafe_code)]
 
 pub mod apps;
+pub mod single_instance;
+pub mod startup;
+pub mod tray;
 
 use std::{
     collections::HashMap,

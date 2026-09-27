@@ -90,7 +90,7 @@ A significant regression should be called out in the PR even when it is not yet 
 
 Required CI runs on `windows-latest` because Windows is the supported product platform. Linux checks are added only once Linux code exists.
 
-Tags matching `v*` build a release binary, generate SHA-256 checksums and create a GitHub Release. Installer, signing, WinGet and auto-update are explicitly deferred.
+Tags matching `v*` build a release binary, generate SHA-256 checksums and create a GitHub Release with a per-user Inno Setup installer (`EskaisRun-<version>-setup.exe`). Release builds are GUI-subsystem executables verified by `scripts/verify-gui-subsystem.ps1`. Code signing, WinGet and auto-update remain explicitly deferred.
 
 ## Definition of Done
 
