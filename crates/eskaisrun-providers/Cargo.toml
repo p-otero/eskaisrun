@@ -10,7 +10,7 @@ rust-version.workspace = true
 eskaisrun-core = { path = "../eskaisrun-core" }
 nucleo = "0.5.0"
 png = "0.18.0"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [lints]
 workspace = true
