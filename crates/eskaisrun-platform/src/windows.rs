@@ -5,6 +5,8 @@ pub mod capture;
 pub mod clipboard;
 mod com;
 pub mod files;
+pub mod image_text;
+mod keyboard;
 pub mod single_instance;
 pub mod startup;
 pub mod tray;
@@ -23,12 +25,19 @@ use windows_sys::Win32::{
         DwmSetWindowAttribute,
     },
     System::{
+        Diagnostics::Debug::MessageBeep,
         Memory::{HeapOptimizeResources, HeapSetInformation},
         SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime},
         Time::SystemTimeToFileTime,
     },
-    UI::WindowsAndMessaging::GetForegroundWindow,
+    UI::WindowsAndMessaging::{GetForegroundWindow, MB_OK},
 };
+
+/// Play the sound Windows uses for warnings.
+pub fn beep() {
+    // SAFETY: it takes a constant.
+    unsafe { MessageBeep(MB_OK) };
+}
 
 type HotkeyHandler = Arc<dyn Fn() + Send + Sync + 'static>;
 
@@ -80,6 +89,7 @@ impl HotkeyRegistry {
         F: Fn() + Send + Sync + 'static,
     {
         let hotkey = canonical.parse::<HotKey>().map_err(|error| error.to_string())?;
+        let hotkey = keyboard::on_this_keyboard(hotkey);
         let handler: HotkeyHandler = Arc::new(handler);
         let mut old = self.remove_registration(slot);
 

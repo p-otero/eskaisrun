@@ -7,7 +7,7 @@ use super::{
     clip_actions, clip_traits, command_for_key, launch_target, launch_target_as_administrator,
     open_web_page, reveal_in_explorer, shortcut_from_key,
 };
-use crate::runtime::SnippetCommand;
+use crate::runtime::{ImageTextCommand, SnippetCommand};
 
 impl Launcher {
     pub(super) fn execute(&mut self, index: usize) {
@@ -180,6 +180,14 @@ impl Launcher {
                 "Ready".clone_into(&mut self.status);
             }
             ClipAction::Copy => worker.copy(entry.id),
+            ClipAction::CopyImageText => match entry.image_text.as_deref() {
+                Some("") => "There is no text in this image".clone_into(&mut self.status),
+                Some(_) => worker.image_text(ImageTextCommand::Copy(entry.id)),
+                None if entry.image.is_some() => {
+                    "The text of this image has not been read yet".clone_into(&mut self.status);
+                }
+                None => {}
+            },
             ClipAction::TogglePin => {
                 worker.toggle_pin(entry.id);
                 if entry.pinned { "Unpinned" } else { "Pinned" }.clone_into(&mut self.status);

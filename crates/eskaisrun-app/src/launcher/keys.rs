@@ -129,6 +129,7 @@ impl Launcher {
     fn on_clip_command(&mut self, letter: char, shift: bool) -> bool {
         match (letter, shift) {
             ('c', false) => self.run_clip_action(ClipAction::Copy),
+            ('t', false) => self.run_clip_action(ClipAction::CopyImageText),
             ('p', false) => self.run_clip_action(ClipAction::TogglePin),
             ('l', false) => self.run_clip_action(ClipAction::SetLabel),
             ('s', false) => self.run_clip_action(ClipAction::SaveAsSnippet),

@@ -9,8 +9,8 @@ use super::*;
 use crate::{
     app_spec,
     runtime::{
-        ApplicationCommand, FileCommand, RecordedCommands, SettingCommand, SnippetCommand,
-        WorkerCommand,
+        ApplicationCommand, FileCommand, ImageTextCommand, RecordedCommands, SettingCommand,
+        SnippetCommand, WorkerCommand,
     },
     view::WINDOW_SIZE,
 };
@@ -133,6 +133,7 @@ fn clip(id: i64, text: &str) -> ClipboardEntry {
         text: text.to_owned(),
         kind: ClipKind::of_text(text),
         image: None,
+        image_text: None,
         char_count: i64::try_from(text.chars().count()).unwrap_or(0),
         label: None,
         pin_order: 0,
@@ -260,7 +261,11 @@ fn the_web_comes_after_everything_else() {
 fn a_capture_from_the_launcher_hides_it_first() {
     let mut harness = Harness::new(Vec::new());
     harness.ui.state.native_hwnd.store(9, Ordering::Release);
-    for (query, kind) in [("capture", CaptureKind::Copy), ("annotate", CaptureKind::Annotate)] {
+    for (query, kind) in [
+        ("capture", CaptureKind::Copy),
+        ("annotate", CaptureKind::Annotate),
+        ("ocr", CaptureKind::Text),
+    ] {
         harness.ui.state.input = TextEdit::new(query);
         harness.ui.update(|launcher, _| launcher.on_query());
         harness.frame();
@@ -280,6 +285,24 @@ fn pins_come_first_under_their_own_heading() {
     assert_eq!(rows[..2], [ClipRow::Section(ClipSection::Pinned), ClipRow::Entry(0)]);
     assert_eq!(rows[rows.len() - 2..], [ClipRow::Section(ClipSection::Earlier), ClipRow::Entry(2)]);
     assert_eq!(harness.selected(), Some(1));
+}
+
+#[test]
+fn an_image_is_found_by_its_text_and_offers_it() {
+    let invoice = ClipboardEntry { image_text: Some("Invoice 1234\nTotal".to_owned()), ..image(1) };
+    let mut harness = Harness::clipboard(vec![invoice, image(2), clip(3, "other")]);
+    harness.ui.state.input = TextEdit::new("invoice");
+    harness.ui.update(|launcher, _| launcher.on_query());
+    harness.frame();
+    assert_eq!(harness.selected(), Some(1));
+    harness.sent();
+    harness.press(Key::Command('t'));
+    assert!(matches!(harness.sent()[..], [WorkerCommand::ImageText(ImageTextCommand::Copy(1))]));
+
+    let mut harness = Harness::clipboard(vec![image(2)]);
+    harness.sent();
+    harness.press(Key::Command('t'));
+    assert!(harness.sent().is_empty());
 }
 
 #[test]

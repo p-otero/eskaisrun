@@ -8,7 +8,7 @@ use eskaisrun_platform::windows::{
     release_free_heap_memory,
 };
 
-use super::{ClipboardWorker, EventSink};
+use super::{ClipboardWorker, EventSink, ImageTextCommand};
 
 type Start = dyn Fn(CaptureKind, Option<isize>) + Send + Sync;
 
@@ -23,6 +23,9 @@ impl CaptureStarter {
             let (worker, answers) = (worker.clone(), ui_events.clone());
             let started = capture_area(options, move |result| {
                 match result {
+                    Ok(Some(picture)) if kind == CaptureKind::Text => {
+                        worker.image_text(ImageTextCommand::ReadScreen(picture));
+                    }
                     Ok(Some(picture)) => worker.captured(picture),
                     Ok(None) => {}
                     Err(error) => answers.status(format!("Could not capture the screen: {error}")),

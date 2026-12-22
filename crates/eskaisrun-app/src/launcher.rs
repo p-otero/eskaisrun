@@ -20,7 +20,7 @@ use eskaisrun_core::{
     BUILTIN_COMMANDS, CommandId, CommandTarget, LauncherCommand, LauncherEffect, LauncherMode,
     LauncherState, LauncherViewId, RootConfigAction, RootItemAction, RootItemKey, RootItemKind,
     RootItemTraits, ViewOrigin,
-    clipboard::{ClipAction, ClipFilter, ClipSection, ClipTraits, clip_actions},
+    clipboard::{ClipAction, ClipContent, ClipFilter, ClipSection, ClipTraits, clip_actions},
     files::FileAction,
     root_item_actions,
     snippets::SnippetAction,
@@ -628,6 +628,9 @@ fn root_items(
         if matches!(command.target, CommandTarget::Capture(_)) {
             terms.push("capture".to_owned());
         }
+        if command.id == CommandId::CaptureText {
+            terms.push("OCR".to_owned());
+        }
         items.push(RootItem {
             key: RootItemKey::new(RootItemKind::BuiltInCommand, command.id.as_str()),
             title: command.name.to_owned(),
@@ -673,7 +676,11 @@ fn web_items(query: &str, engine: SearchEngine) -> impl Iterator<Item = RootItem
 pub(crate) const fn clip_traits(entry: &ClipboardEntry) -> ClipTraits {
     ClipTraits {
         pinned: entry.pinned,
-        is_image: entry.image.is_some(),
+        content: match (&entry.image, &entry.image_text) {
+            (None, _) => ClipContent::Text,
+            (Some(_), Some(found)) if !found.is_empty() => ClipContent::ImageWithText,
+            (Some(_), _) => ClipContent::Image,
+        },
         has_source: entry.source_app.is_some(),
     }
 }

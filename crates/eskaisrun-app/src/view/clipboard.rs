@@ -223,6 +223,9 @@ fn details(launcher: &Launcher, entry: &ClipboardEntry, shown: &str) -> El {
         None => text_size(entry, shown),
     };
     let mut lines = vec![("Size", size)];
+    if let Some(found) = entry.image_text.as_deref().filter(|found| !found.is_empty()) {
+        lines.push(("Text", one_line(found)));
+    }
     if let Some(source) = &entry.source_app {
         lines.push(("Copied from", one_line(source)));
     }
@@ -271,6 +274,7 @@ pub(super) fn clip_menu_item(action: ClipAction, pinned: bool, confirming: bool)
     let icon = match action {
         ClipAction::Paste => &icons::CLIPBOARD_PASTE,
         ClipAction::Copy => &icons::COPY,
+        ClipAction::CopyImageText => &icons::SCAN_TEXT,
         ClipAction::TogglePin if pinned => &icons::PIN_OFF,
         ClipAction::TogglePin => &icons::PIN,
         ClipAction::SetLabel => &icons::PENCIL,

@@ -87,10 +87,11 @@ fn shorten(folder: &str, home: &str) -> String {
 
 /// List title of an entry without its label.
 pub(crate) fn clip_title(entry: &ClipboardEntry) -> String {
-    entry.image.map_or_else(
-        || one_line(&entry.text),
-        |image| format!("Image {} × {}", image.width, image.height),
-    )
+    match (entry.image, entry.image_text.as_deref()) {
+        (None, _) => one_line(&entry.text),
+        (Some(image), None | Some("")) => format!("Image {} × {}", image.width, image.height),
+        (Some(_), Some(found)) => format!("Image · {}", one_line(found)),
+    }
 }
 
 pub(crate) fn byte_size(bytes: i64) -> String {
