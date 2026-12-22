@@ -19,6 +19,7 @@ use std::{
 
 use eskaisrun_platform::windows::{
     capture::{HDR_ARGUMENT, copy_hdr_screens},
+    image_text::{TEXT_ARGUMENT, read_image_texts},
     release_free_heap_memory,
     single_instance::{InstanceServer, SingleInstance},
     startup::STARTUP_ARGUMENT,
@@ -160,6 +161,11 @@ fn main() {
         if let Err(error) = copy_hdr_screens(std::io::stdin().lock(), std::io::stdout().lock()) {
             eprintln!("[capture] {error}");
         }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some(TEXT_ARGUMENT) {
+        // The launcher has already been told about any error.
+        let _ = read_image_texts(std::io::stdin().lock(), std::io::stdout().lock());
         return;
     }
     let mut started = Some(Instant::now());

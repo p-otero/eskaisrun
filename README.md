@@ -1,6 +1,6 @@
 # EskaisRun
 
-A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberately focused on speed, low memory usage, clipboard history, and secure access to project credentials.
+A tiny, keyboard-first launcher for Windows, focused on speed, low memory usage, clipboard history, screenshots, and secure access to project credentials.
 
 ## Install
 
@@ -8,7 +8,7 @@ Download `EskaisRun-<version>-setup.exe` from the [latest release](https://githu
 
 Open it with `Alt+Space`. `Ctrl+K` shows what can be done with the selected item and `Ctrl+,` opens Settings.
 
-Screenshot Area and Screenshot and Annotate have no shortcut at first: select them, press `Ctrl+K` and choose Set Hotkey. Drag to select an area or click a window.
+Screenshot Area, Screenshot and Annotate and Copy Text from Screen have no shortcut at first: select them, press `Ctrl+K` and choose Set Hotkey. Drag to select an area or click a window.
 
 ## Product principles
 
@@ -43,6 +43,7 @@ Screenshot Area and Screenshot and Annotate have no shortcut at first: select th
 8. Snippets, and Settings for the global shortcut, new versions and ignored applications.
 9. Screen capture of an area or a window, with arrows, boxes, text, hidden parts and a note for whoever receives it ([why it is our own](docs/adr/0006-screen-capture.md)).
 10. Web searches and addresses in the default browser.
+11. Text in images: images in the clipboard history are found by what they say, and their text can be copied ([how](docs/adr/0007-text-in-images.md)).
 
 Then add KeePass/KDBX secrets.
 

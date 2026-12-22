@@ -278,6 +278,7 @@ fn root_icon(launcher: &Launcher, item: &RootItem) -> El {
         let glyph = match command {
             CommandId::AnnotateArea => &icons::PENCIL,
             CommandId::CaptureArea => &icons::CROP,
+            CommandId::CaptureText => &icons::SCAN_TEXT,
             CommandId::ClipboardHistory => &icons::CLIPBOARD_LIST,
             CommandId::SearchFiles => &icons::FILE_SEARCH,
             CommandId::Settings => &icons::SETTINGS,

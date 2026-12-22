@@ -9,10 +9,11 @@ The user captures parts of the screen many times a day, sometimes to point at so
 
 ## Decision
 
-Two built-in commands, each with its own global shortcut and alias:
+Three built-in commands, each with its own global shortcut and alias:
 
 - **Screenshot Area** copies the selection as soon as the mouse button goes up.
 - **Screenshot and Annotate** first offers arrows, boxes, a pen, text, hiding parts and a note. `Enter` copies.
+- **Copy Text from Screen** copies only the text in the selection ([ADR 0007](0007-text-in-images.md)).
 
 Dragging selects an area and a click selects the window under the pointer, or the whole screen on the desktop.
 

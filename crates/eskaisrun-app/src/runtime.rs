@@ -4,6 +4,7 @@ mod applications;
 mod capture;
 mod clipboard;
 mod files;
+mod image_text;
 mod platform;
 mod settings;
 mod snippets;
@@ -45,6 +46,7 @@ pub(crate) use clipboard::{ClipboardWorker, StoredState, start_clipboard_worker}
 #[cfg(test)]
 pub(crate) use files::FileCommand;
 pub(crate) use files::{FilesWorker, start_files_worker};
+pub(crate) use image_text::ImageTextCommand;
 pub(crate) use platform::{ItemLaunch, LoadedApplicationHotkey, PlatformRuntime, PlatformStartup};
 pub(crate) use settings::SettingCommand;
 pub(crate) use snippets::SnippetCommand;

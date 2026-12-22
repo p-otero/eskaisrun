@@ -124,6 +124,7 @@ impl ClipSection {
 pub enum ClipAction {
     Paste,
     Copy,
+    CopyImageText,
     TogglePin,
     SetLabel,
     MovePinUp,
@@ -140,6 +141,7 @@ impl ClipAction {
         match self {
             Self::Paste => "Paste",
             Self::Copy => "Copy",
+            Self::CopyImageText => "Copy Text from Image",
             Self::TogglePin if pinned => "Unpin",
             Self::TogglePin => "Pin",
             Self::SetLabel => "Set Label",
@@ -157,6 +159,7 @@ impl ClipAction {
         match self {
             Self::Paste => "Enter",
             Self::Copy => "Ctrl+C",
+            Self::CopyImageText => "Ctrl+T",
             Self::TogglePin => "Ctrl+P",
             Self::SetLabel => "Ctrl+L",
             Self::MovePinUp => "Ctrl+Shift+Up",
@@ -168,11 +171,21 @@ impl ClipAction {
     }
 }
 
+/// What an entry can give, besides itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipContent {
+    #[default]
+    Text,
+    Image,
+    /// An image in which text was found.
+    ImageWithText,
+}
+
 /// What decides the actions of a clipboard entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClipTraits {
     pub pinned: bool,
-    pub is_image: bool,
+    pub content: ClipContent,
     /// Whether it is known which application it was copied from.
     pub has_source: bool,
 }
@@ -180,13 +193,16 @@ pub struct ClipTraits {
 /// Action panel entries for a selected clipboard entry.
 #[must_use]
 pub fn clip_actions(traits: ClipTraits) -> Vec<ClipAction> {
-    let mut actions =
-        vec![ClipAction::Paste, ClipAction::Copy, ClipAction::TogglePin, ClipAction::SetLabel];
+    let mut actions = vec![ClipAction::Paste, ClipAction::Copy];
+    if traits.content == ClipContent::ImageWithText {
+        actions.push(ClipAction::CopyImageText);
+    }
+    actions.extend([ClipAction::TogglePin, ClipAction::SetLabel]);
     if traits.pinned {
         actions.push(ClipAction::MovePinUp);
         actions.push(ClipAction::MovePinDown);
     }
-    if !traits.is_image {
+    if traits.content == ClipContent::Text {
         actions.push(ClipAction::SaveAsSnippet);
     }
     actions.push(ClipAction::Delete);
@@ -331,10 +347,19 @@ mod tests {
 
     #[test]
     fn an_entry_only_offers_what_it_can_do() {
-        let image =
-            clip_actions(ClipTraits { is_image: true, has_source: true, ..ClipTraits::default() });
+        let image = clip_actions(ClipTraits {
+            content: ClipContent::Image,
+            has_source: true,
+            pinned: false,
+        });
         assert!(!image.contains(&ClipAction::SaveAsSnippet));
         assert!(image.contains(&ClipAction::IgnoreSource));
+        assert!(!image.contains(&ClipAction::CopyImageText));
+        let with_text = clip_actions(ClipTraits {
+            content: ClipContent::ImageWithText,
+            ..ClipTraits::default()
+        });
+        assert_eq!(with_text[2], ClipAction::CopyImageText);
 
         let text = clip_actions(ClipTraits::default());
         assert!(text.contains(&ClipAction::SaveAsSnippet));

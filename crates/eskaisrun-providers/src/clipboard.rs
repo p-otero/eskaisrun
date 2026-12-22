@@ -1,3 +1,4 @@
+mod images;
 mod search;
 mod settings;
 mod snippets;
@@ -42,6 +43,9 @@ pub struct ClipboardEntry {
     pub text: String,
     pub kind: ClipKind,
     pub image: Option<ClipboardImage>,
+    /// The start of the text found in an image; `None` until it has been read.
+    /// [`ClipboardStore::image_text`] reads the whole of it.
+    pub image_text: Option<String>,
     /// Characters in the full text.
     pub char_count: i64,
     pub label: Option<String>,
@@ -68,6 +72,10 @@ impl ClipboardEntry {
         if let Some(image) = self.image {
             // Writing to a `String` cannot fail.
             let _ = write!(haystack, "image {}x{}", image.width, image.height);
+        }
+        if let Some(found) = &self.image_text {
+            haystack.push(' ');
+            haystack.push_str(found);
         }
         if let Some(source) = &self.source_app {
             haystack.push(' ');
@@ -295,13 +303,6 @@ impl ClipboardStore {
             )
             .optional()
             .map_err(ClipboardError::from)
-    }
-
-    /// PNG file of an image entry.
-    #[must_use]
-    pub fn image_path(&self, entry: &ClipboardEntry) -> Option<PathBuf> {
-        entry.image?;
-        Some(self.image_dir.as_ref()?.join(format!("{}.png", entry.content_hash)))
     }
 
     /// Pinned entries in their own order, then the rest by recency.
@@ -619,6 +620,7 @@ impl ClipboardStore {
         snippets::initialize(&self.connection)?;
         self.migrate_command_config()?;
         self.migrate_clipboard_entries()?;
+        self.migrate_image_text()?;
         Ok(())
     }
 
@@ -759,8 +761,10 @@ fn kind_from_name(name: &str) -> ClipKind {
     }
 }
 
+/// The last one keeps as many characters as [`LIST_TEXT_CHARS`].
 const ENTRY_COLUMNS: &str = "id, preview, content_hash, created_at, last_used_at, use_count, \
-     pinned, source_app, kind, char_count, label, pin_order, image_width, image_height, image_bytes";
+     pinned, source_app, kind, char_count, label, pin_order, image_width, image_height, image_bytes, \
+     substr(image_text, 1, 2000)";
 
 fn map_entry(row: &Row<'_>) -> rusqlite::Result<ClipboardEntry> {
     let kind = kind_from_name(&row.get::<_, String>(8)?);
@@ -777,6 +781,7 @@ fn map_entry(row: &Row<'_>) -> rusqlite::Result<ClipboardEntry> {
         text: row.get(1)?,
         kind,
         image,
+        image_text: row.get(15)?,
         char_count: row.get(9)?,
         label: row.get(10)?,
         pin_order: row.get(11)?,
@@ -809,6 +814,7 @@ mod tests {
             text: text.to_owned(),
             kind: ClipKind::of_text(text),
             image: None,
+            image_text: None,
             char_count: sqlite_limit(text.chars().count()),
             label: None,
             pin_order: 0,
@@ -998,6 +1004,15 @@ mod tests {
         let first_file = store.image_path(&first).ok_or(ClipboardError::MissingEntry)?;
         assert_eq!(fs::read(&first_file)?, b"png one");
         assert_eq!(store.full_text(first.id)?, None);
+
+        assert_eq!(store.unread_images()?, vec![(first.id, first_file.clone())]);
+        let long = "é".repeat(LIST_TEXT_CHARS + 1);
+        assert!(store.set_image_text(first.id, &long)?);
+        assert_eq!(store.unread_images()?, Vec::new());
+        assert_eq!(store.image_text(first.id)?.as_ref(), Some(&long));
+        let listed = store.recent(1)?.remove(0).image_text.unwrap_or_default();
+        assert_eq!(listed.chars().count(), LIST_TEXT_CHARS);
+        assert!(!store.set_image_text(first.id + 100, "gone")?);
 
         let second = store
             .ingest_image(b"png two", (8, 6), None, 3_000)?

@@ -22,6 +22,7 @@ pub enum ProviderKind {
 pub enum CommandId {
     AnnotateArea,
     CaptureArea,
+    CaptureText,
     ClipboardHistory,
     SearchFiles,
     Settings,
@@ -34,6 +35,7 @@ impl CommandId {
         match self {
             Self::AnnotateArea => "annotate-area",
             Self::CaptureArea => "capture-area",
+            Self::CaptureText => "capture-text",
             Self::ClipboardHistory => "clipboard-history",
             Self::SearchFiles => "search-files",
             Self::Settings => "settings",
@@ -81,6 +83,8 @@ pub enum CaptureKind {
     Copy,
     /// The user can draw on it first.
     Annotate,
+    /// Only the text in it is copied.
+    Text,
 }
 
 /// Immutable metadata for a built-in command.
@@ -229,6 +233,14 @@ pub const CAPTURE_AREA_COMMAND: CommandDefinition = CommandDefinition {
     target: CommandTarget::Capture(CaptureKind::Copy),
 };
 
+pub const CAPTURE_TEXT_COMMAND: CommandDefinition = CommandDefinition {
+    id: CommandId::CaptureText,
+    name: "Copy Text from Screen",
+    category: CommandCategory::Utilities,
+    icon: Some("T"),
+    target: CommandTarget::Capture(CaptureKind::Text),
+};
+
 /// Clipboard History is deliberately a command, not a Root Search provider.
 pub const CLIPBOARD_HISTORY_COMMAND: CommandDefinition = CommandDefinition {
     id: CommandId::ClipboardHistory,
@@ -264,9 +276,10 @@ pub const SNIPPETS_COMMAND: CommandDefinition = CommandDefinition {
 };
 
 /// Built-in commands currently discoverable from Root Search.
-pub const BUILTIN_COMMANDS: [CommandDefinition; 6] = [
+pub const BUILTIN_COMMANDS: [CommandDefinition; 7] = [
     ANNOTATE_AREA_COMMAND,
     CAPTURE_AREA_COMMAND,
+    CAPTURE_TEXT_COMMAND,
     CLIPBOARD_HISTORY_COMMAND,
     SEARCH_FILES_COMMAND,
     SETTINGS_COMMAND,
@@ -560,6 +573,7 @@ mod tests {
             [
                 ("annotate-area", Capture(CaptureKind::Annotate)),
                 ("capture-area", Capture(CaptureKind::Copy)),
+                ("capture-text", Capture(CaptureKind::Text)),
                 ("clipboard-history", View(LauncherViewId::ClipboardHistory)),
                 ("search-files", View(LauncherViewId::SearchFiles)),
                 ("settings", View(LauncherViewId::Settings)),
