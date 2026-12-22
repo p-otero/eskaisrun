@@ -8,7 +8,7 @@ mod snippets;
 use std::borrow::Cow;
 
 use eskaisrun_core::{
-    CommandId, LauncherMode, LauncherViewId, RootConfigAction, RootItemAction,
+    CommandId, LauncherMode, LauncherViewId, RootConfigAction, RootItemAction, RootItemKind,
     clipboard::clip_actions, files::FileAction, snippets::SnippetAction,
 };
 use eskaisrun_providers::{applications::ApplicationPackaging, root_search::RootItem};
@@ -34,10 +34,12 @@ const ROOT_ROW_HEIGHT: f32 = 36.0;
 const SECTION_HEIGHT: f32 = 28.0;
 const ICON_SIZE: f32 = 16.0;
 
+/// The font of labels, also outside the launcher window.
+pub(crate) const INTERFACE_FONT: &[u8] = include_bytes!("../assets/fonts/Geist-Medium.ttf");
 /// Font files of the app: Geist, the Eskais typeface. Licence: `assets/fonts/OFL.txt`.
 pub(crate) const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist-Regular.ttf"),
-    include_bytes!("../assets/fonts/Geist-Medium.ttf"),
+    INTERFACE_FONT,
     include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
 ];
 /// Sans and mono families. The Windows ones cover scripts Geist lacks.
@@ -251,6 +253,7 @@ fn root_row(launcher: &Launcher, index: usize) -> El {
         content = content.child(shortcut(hotkey));
     }
     let kind = match entry.map(|entry| entry.packaging) {
+        None if item.key.kind == RootItemKind::WebPage => "Browser",
         None => "Command",
         Some(ApplicationPackaging::Packaged) => "Store App",
         Some(ApplicationPackaging::ClassicWin32) => "Application",
@@ -273,12 +276,17 @@ fn root_icon(launcher: &Launcher, item: &RootItem) -> El {
     let tile = tile.center();
     if let Some(command) = command_for_key(&item.key) {
         let glyph = match command {
+            CommandId::AnnotateArea => &icons::PENCIL,
+            CommandId::CaptureArea => &icons::CROP,
             CommandId::ClipboardHistory => &icons::CLIPBOARD_LIST,
             CommandId::SearchFiles => &icons::FILE_SEARCH,
             CommandId::Settings => &icons::SETTINGS,
             CommandId::Snippets => &icons::TEXT_QUOTE,
         };
         return tile.child(icon(glyph, ICON_SIZE).color(paint(|c| c.foreground)));
+    }
+    if item.key.kind == RootItemKind::WebPage {
+        return tile.child(muted_icon(&icons::GLOBE));
     }
     let tile = tile.radius(6.0).fill(paint(|c| c.muted));
     tile.child(text(fallback_glyph(&item.title)).font(CAPTION).color(paint(|c| c.muted_foreground)))

@@ -26,17 +26,38 @@ const SNAPSHOT_LIMIT: usize = 10_000;
 #[derive(Debug)]
 pub(crate) enum WorkerCommand {
     Ingest(ClipboardCapture),
+    /// A part of the screen, as a `CF_DIB` block, to copy and keep.
+    Captured(Vec<u8>),
     TogglePin(i64),
-    MovePin { id: i64, up: bool },
-    SetLabel { id: i64, label: Option<String> },
+    MovePin {
+        id: i64,
+        up: bool,
+    },
+    SetLabel {
+        id: i64,
+        label: Option<String>,
+    },
     Delete(i64),
     ClearUnpinned,
     Copy(i64),
     CopyText(String),
-    Paste { id: i64, launcher: isize, target: isize },
-    LoadPreview { id: i64, bounds: (u32, u32) },
-    SaveCommandHotkey { command: CommandId, hotkey: Option<StoredCommandHotkey> },
-    SaveAlias { command: CommandId, alias: Option<String> },
+    Paste {
+        id: i64,
+        launcher: isize,
+        target: isize,
+    },
+    LoadPreview {
+        id: i64,
+        bounds: (u32, u32),
+    },
+    SaveCommandHotkey {
+        command: CommandId,
+        hotkey: Option<StoredCommandHotkey>,
+    },
+    SaveAlias {
+        command: CommandId,
+        alias: Option<String>,
+    },
     RecordCommandUse(CommandId),
     Snippet(SnippetCommand),
     Setting(SettingCommand),
@@ -54,6 +75,10 @@ impl ClipboardWorker {
 
     pub(crate) fn ingest(&self, capture: ClipboardCapture) {
         self.send(WorkerCommand::Ingest(capture));
+    }
+
+    pub(crate) fn captured(&self, picture: Vec<u8>) {
+        self.send(WorkerCommand::Captured(picture));
     }
 
     pub(crate) fn toggle_pin(&self, id: i64) {
@@ -174,6 +199,10 @@ fn run_clipboard_command(
                 return Ok(());
             }
         }
+        WorkerCommand::Captured(dib) => {
+            let (width, height) = copy_capture(store, &dib)?;
+            ui_events.status(format!("Copied · {width} × {height}"));
+        }
         WorkerCommand::TogglePin(id) => {
             if store.toggle_pinned(id).map_err(text)?.is_none() {
                 return Err("Clipboard item no longer exists".to_owned());
@@ -255,6 +284,15 @@ fn ingest(store: &ClipboardStore, capture: ClipboardCapture) -> Result<bool, Str
         ClipboardContent::Dib(dib) => dib_to_png(&dib)?,
     };
     Ok(store.ingest_image(&png, size, source, now).map_err(text)?.is_some())
+}
+
+/// Copy a part of the screen and keep it. Returns its size.
+fn copy_capture(store: &ClipboardStore, dib: &[u8]) -> Result<(u32, u32), String> {
+    let (png, size) = dib_to_png(dib)?;
+    // The user is about to paste it, so the history can wait.
+    write_clipboard(ClipboardWrite::Image { png: &png, dib })?;
+    store.ingest_image(&png, size, None, epoch_millis()).map_err(text)?;
+    Ok(size)
 }
 
 fn copy_entry(store: &ClipboardStore, id: i64) -> Result<(), String> {

@@ -1,4 +1,4 @@
-use eskaisrun_core::clipboard::ClipKind;
+use eskaisrun_core::{CaptureKind, clipboard::ClipKind};
 use eskaisrun_providers::{
     clipboard::{ClipboardImage, Settings, Snippet, StoredCommandHotkey},
     files::FileEntry,
@@ -171,6 +171,13 @@ fn root_items_only_contain_applications_and_commands() {
     assert!(items.iter().any(|item| item.key.id == "editor"));
 }
 
+/// `Enter` right after opening the launcher must not do anything surprising.
+#[test]
+fn the_clipboard_is_the_first_command_until_others_are_used() {
+    let harness = Harness::new(Vec::new());
+    assert_eq!(harness.ui.state.root_results[0].key.id, "clipboard-history");
+}
+
 #[test]
 fn icon_cache_evicts_the_least_recently_used_entries() {
     let icon = || Pixels::from_rgba(1, 1, vec![0; 4]);
@@ -211,6 +218,43 @@ fn the_clipboard_opens_from_root_search_and_escape_goes_back() {
     harness.press(Key::Escape);
     assert!(harness.drawn("root-list"));
     assert!(!harness.drawn("clip-list"));
+}
+
+#[test]
+fn the_web_comes_after_everything_else() {
+    let mut harness = Harness::new(Vec::new());
+    let web = |harness: &Harness| -> Vec<String> {
+        let results = harness.ui.state.root_results.iter();
+        results
+            .skip_while(|item| item.key.kind != RootItemKind::WebPage)
+            .map(|item| item.title.clone())
+            .collect()
+    };
+    assert_eq!(web(&harness), Vec::<String>::new());
+
+    harness.press(Key::Text("editor".to_owned()));
+    assert_eq!(harness.ui.state.root_results[0].key.id, "editor");
+    assert_eq!(web(&harness), ["Search the web for “editor”"]);
+    harness.press(Key::Up);
+    let selected = harness.ui.state.selected_root().unwrap();
+    assert_eq!(selected.key.kind, RootItemKind::WebPage);
+
+    harness.press(Key::Text(".com".to_owned()));
+    assert_eq!(web(&harness), ["Open editor.com", "Search the web for “editor.com”"]);
+}
+
+#[test]
+fn a_capture_from_the_launcher_hides_it_first() {
+    let mut harness = Harness::new(Vec::new());
+    harness.ui.state.native_hwnd.store(9, Ordering::Release);
+    for (query, kind) in [("capture", CaptureKind::Copy), ("annotate", CaptureKind::Annotate)] {
+        harness.ui.state.input = TextEdit::new(query);
+        harness.ui.update(|launcher, _| launcher.on_query());
+        harness.frame();
+        harness.press(Key::Enter);
+        assert_eq!(harness.commands.captures.try_recv(), Ok((kind, Some(9))));
+        assert!(matches!(harness.sent()[..], [WorkerCommand::RecordCommandUse(_)]));
+    }
 }
 
 #[test]

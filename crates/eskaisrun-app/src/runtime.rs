@@ -1,6 +1,7 @@
 //! Everything behind the interface: worker threads, global shortcuts and launching.
 
 mod applications;
+mod capture;
 mod clipboard;
 mod files;
 mod platform;
@@ -15,6 +16,8 @@ use std::sync::{
     atomic::{AtomicIsize, Ordering},
 };
 
+#[cfg(test)]
+use eskaisrun_core::CaptureKind;
 use eskaisrun_core::{CommandId, LauncherViewId};
 use eskaisrun_platform::windows::{
     apps::{
@@ -23,6 +26,7 @@ use eskaisrun_platform::windows::{
     },
     files::open_file as open_with_default_application,
     foreground_window,
+    web::open_url,
 };
 use eskaisrun_providers::{
     applications::{ApplicationEntry, LaunchTarget},
@@ -34,6 +38,7 @@ use rune::Pixels;
 #[cfg(test)]
 pub(crate) use applications::ApplicationCommand;
 pub(crate) use applications::{ApplicationsWorker, start_applications_worker};
+pub(crate) use capture::CaptureStarter;
 #[cfg(test)]
 pub(crate) use clipboard::WorkerCommand;
 pub(crate) use clipboard::{ClipboardWorker, StoredState, start_clipboard_worker};
@@ -198,6 +203,12 @@ pub(crate) fn open_file(path: &str) -> Result<(), String> {
 }
 
 /// # Errors
+/// Returns an error when no browser opens.
+pub(crate) fn open_web_page(url: &str) -> Result<(), String> {
+    open_url(url)
+}
+
+/// # Errors
 /// Returns an error when File Explorer cannot be opened.
 pub(crate) fn reveal_in_explorer(path: &str) -> Result<(), String> {
     reveal_application_in_explorer(path)
@@ -229,6 +240,7 @@ pub(crate) struct UiRuntime {
     pub applications: ApplicationsWorker,
     pub files: FilesWorker,
     pub updates: UpdateChecker,
+    pub captures: CaptureStarter,
 }
 
 #[cfg(test)]
@@ -239,6 +251,7 @@ impl UiRuntime {
         let (application_sender, applications) = mpsc::channel();
         let (file_sender, files) = mpsc::channel();
         let (check_sender, update_checks) = mpsc::channel();
+        let (capture_sender, captures) = mpsc::channel();
         let runtime = Self {
             worker: ClipboardWorker { sender: clipboard_sender },
             applications: ApplicationsWorker { sender: application_sender },
@@ -246,8 +259,11 @@ impl UiRuntime {
             updates: UpdateChecker(Arc::new(move || {
                 let _ = check_sender.send(());
             })),
+            captures: CaptureStarter(Arc::new(move |kind, closing| {
+                let _ = capture_sender.send((kind, closing));
+            })),
         };
-        (runtime, RecordedCommands { clipboard, applications, files, update_checks })
+        (runtime, RecordedCommands { clipboard, applications, files, update_checks, captures })
     }
 }
 
@@ -257,6 +273,7 @@ pub(crate) struct RecordedCommands {
     pub applications: mpsc::Receiver<ApplicationCommand>,
     pub files: mpsc::Receiver<FileCommand>,
     pub update_checks: mpsc::Receiver<()>,
+    pub captures: mpsc::Receiver<(CaptureKind, Option<isize>)>,
 }
 
 #[cfg(test)]

@@ -129,13 +129,13 @@ fn location(request: &Handle) -> Result<String, String> {
     Ok(String::from_utf16_lossy(buffer.get(..units).unwrap_or_default()))
 }
 
-/// Open an `https` address in the default browser.
+/// Open a web address in the default browser.
 ///
 /// # Errors
 /// Returns an error for any other kind of address, or when no browser opens.
 pub fn open_url(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err("Only https addresses can be opened".to_owned());
+    if !["https://", "http://"].iter().any(|scheme| url.starts_with(scheme)) {
+        return Err("Only web addresses can be opened".to_owned());
     }
     shell_execute(url, None, None, None)
 }
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn only_web_addresses_are_opened() {
-        for address in ["", r"C:\Windows\notepad.exe", "file:///C:/a.exe", "http://example.com"] {
+        for address in ["", r"C:\Windows\notepad.exe", "file:///C:/a.exe", "javascript:alert(1)"] {
             assert!(open_url(address).is_err(), "{address}");
         }
     }

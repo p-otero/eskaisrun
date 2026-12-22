@@ -1092,8 +1092,8 @@ mod tests {
 
         let states = store.command_states()?;
         assert_eq!(states.len(), BUILTIN_COMMANDS.len());
-        assert_eq!(states[0].0, CommandId::ClipboardHistory);
-        assert_eq!(states[0].1.use_count, 1);
+        let used = states.iter().filter(|(_, state)| state.use_count == 1).map(|(id, _)| *id);
+        assert!(used.eq([CommandId::ClipboardHistory]));
         Ok(())
     }
 

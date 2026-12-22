@@ -8,13 +8,15 @@ Download `EskaisRun-<version>-setup.exe` from the [latest release](https://githu
 
 Open it with `Alt+Space`. `Ctrl+K` shows what can be done with the selected item and `Ctrl+,` opens Settings.
 
+Screenshot Area and Screenshot and Annotate have no shortcut at first: select them, press `Ctrl+K` and choose Set Hotkey.
+
 ## Product principles
 
 - **Keyboard first** — mouse optional for the core workflow.
 - **Instant** — the launcher should feel immediate when summoned and while typing.
 - **Small** — no Electron, no WebView, no Node runtime.
 - **Focused** — apps, clipboard, secrets first; everything else must justify its cost.
-- **Local-first** — clipboard and usage data stay local. The only request to the internet asks GitHub once a day for the latest version, and can be turned off.
+- **Local-first** — clipboard and usage data stay local. Its only request to the internet asks GitHub once a day for the latest version, and can be turned off.
 - **Do not reinvent cryptography** — secrets come from a dedicated provider such as KeePass/KDBX.
 
 ## Stack
@@ -39,6 +41,8 @@ Open it with `Alt+Space`. `Ctrl+K` shows what can be done with the selected item
 6. Performance instrumentation from day one.
 7. File search by name.
 8. Snippets, and Settings for the global shortcut, new versions and ignored applications.
+9. Screen capture of an area, with arrows, boxes, text and hidden parts ([why it is our own](docs/adr/0006-screen-capture.md)).
+10. Web searches and addresses in the default browser.
 
 Then add KeePass/KDBX secrets.
 

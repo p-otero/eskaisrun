@@ -24,6 +24,7 @@ use eskaisrun_core::{
     files::FileAction,
     root_item_actions,
     snippets::SnippetAction,
+    web::web_pages,
 };
 use eskaisrun_providers::{
     applications::{ApplicationEntry, ApplicationPackaging},
@@ -35,7 +36,8 @@ use rune::{AppHandle, Key, KeyEvent, TextEdit, Tx};
 use crate::{
     runtime::{
         AppEvent, ClipPreview, ItemLaunch, LoadedApplicationHotkey, PlatformRuntime, StoredState,
-        UiRuntime, launch_target, launch_target_as_administrator, reveal_in_explorer,
+        UiRuntime, launch_target, launch_target_as_administrator, open_web_page,
+        reveal_in_explorer,
     },
     text::{Clock, shortcut_from_key},
 };
@@ -400,6 +402,9 @@ impl Launcher {
     fn collect_root(&mut self) {
         self.root_results = self.root_search.results(ROOT_RESULT_LIMIT);
         if self.state.active_view() == LauncherViewId::RootSearch {
+            self.root_results.extend(web_items(self.state.query()));
+        }
+        if self.state.active_view() == LauncherViewId::RootSearch {
             self.state.clamp_result_selection(self.root_results.len());
             self.request_icons();
         }
@@ -497,6 +502,7 @@ impl Launcher {
                 self.command_states.get(&command_for_key(key)?)?.hotkey.as_ref()
             }
             RootItemKind::Application => self.application(key)?.hotkey.as_ref(),
+            RootItemKind::WebPage => None,
         };
         hotkey.map(|hotkey| hotkey.display.as_str())
     }
@@ -617,11 +623,15 @@ fn root_items(
     let mut items = Vec::with_capacity(applications.len() + BUILTIN_COMMANDS.len());
     for command in &BUILTIN_COMMANDS {
         let state = command_states.get(&command.id);
+        let mut terms = vec!["EskaisRun".to_owned(), "command".to_owned()];
+        if matches!(command.target, CommandTarget::Capture(_)) {
+            terms.push("capture".to_owned());
+        }
         items.push(RootItem {
             key: RootItemKey::new(RootItemKind::BuiltInCommand, command.id.as_str()),
             title: command.name.to_owned(),
             subtitle: Some("EskaisRun Command".to_owned()),
-            terms: vec!["EskaisRun".to_owned(), "command".to_owned()],
+            terms,
             alias: state.and_then(|state| state.alias.clone()),
             use_count: state.map_or(0, |state| state.use_count),
             last_used_at: state.map_or(0, |state| state.last_used_at),
@@ -644,6 +654,19 @@ fn root_items(
         });
     }
     items
+}
+
+/// The web comes after every application and command. `Up` goes straight to it.
+fn web_items(query: &str) -> impl Iterator<Item = RootItem> {
+    web_pages(query).into_iter().map(|page| RootItem {
+        key: RootItemKey::new(RootItemKind::WebPage, page.url),
+        title: page.title,
+        subtitle: None,
+        terms: Vec::new(),
+        alias: None,
+        use_count: 0,
+        last_used_at: 0,
+    })
 }
 
 pub(crate) const fn clip_traits(entry: &ClipboardEntry) -> ClipTraits {
