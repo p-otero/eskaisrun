@@ -2,6 +2,8 @@
 
 pub mod apps;
 pub mod clipboard;
+mod com;
+pub mod files;
 pub mod single_instance;
 pub mod startup;
 pub mod tray;

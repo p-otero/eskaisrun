@@ -1,10 +1,10 @@
 //! What the launcher does with the selected item.
 
 use super::{
-    BUILTIN_COMMANDS, ClipAction, ClipFilter, CommandTarget, Editing, ItemLaunch, KeyEvent,
-    Launcher, LauncherViewId, Ordering, RootConfigAction, RootItem, RootItemAction, RootItemKey,
-    RootItemKind, TextEdit, Tx, ViewOrigin, clip_actions, command_for_key, launch_target,
-    launch_target_as_administrator, reveal_in_explorer, shortcut_from_key,
+    BUILTIN_COMMANDS, ClipAction, ClipFilter, CommandTarget, Editing, FileAction, ItemLaunch,
+    KeyEvent, Launcher, LauncherViewId, Ordering, RootConfigAction, RootItem, RootItemAction,
+    RootItemKey, RootItemKind, TextEdit, Tx, ViewOrigin, clip_actions, command_for_key,
+    launch_target, launch_target_as_administrator, reveal_in_explorer, shortcut_from_key,
 };
 
 impl Launcher {
@@ -16,6 +16,7 @@ impl Launcher {
                 }
             }
             LauncherViewId::ClipboardHistory => self.run_clip_action(ClipAction::Paste),
+            LauncherViewId::SearchFiles => self.open_selected_file(),
         }
     }
 
@@ -35,6 +36,11 @@ impl Launcher {
                 };
                 if let Some(action) = clip_actions(pinned).get(index).copied() {
                     self.run_clip_action(action);
+                }
+            }
+            LauncherViewId::SearchFiles => {
+                if let Some(action) = FileAction::ALL.get(index).copied() {
+                    self.run_file_action(action);
                 }
             }
         }

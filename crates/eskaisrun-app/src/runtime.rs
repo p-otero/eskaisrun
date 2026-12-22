@@ -2,6 +2,7 @@
 
 mod applications;
 mod clipboard;
+mod files;
 mod platform;
 
 #[cfg(test)]
@@ -17,11 +18,13 @@ use eskaisrun_platform::windows::{
         ApplicationTarget, launch_application, launch_application_as_administrator,
         reveal_application_in_explorer,
     },
+    files::open_file as open_with_default_application,
     foreground_window,
 };
 use eskaisrun_providers::{
     applications::{ApplicationEntry, LaunchTarget},
     clipboard::{ClipboardEntry, CommandState},
+    files::FileEntry,
 };
 use rune::Pixels;
 
@@ -31,6 +34,9 @@ pub(crate) use applications::{ApplicationsWorker, start_applications_worker};
 #[cfg(test)]
 pub(crate) use clipboard::WorkerCommand;
 pub(crate) use clipboard::{ClipboardWorker, start_clipboard_worker};
+#[cfg(test)]
+pub(crate) use files::FileCommand;
+pub(crate) use files::{FilesWorker, start_files_worker};
 pub(crate) use platform::{ItemLaunch, LoadedApplicationHotkey, PlatformRuntime, PlatformStartup};
 
 /// Longest text shown in the preview pane; the rest is still pasted and copied.
@@ -44,6 +50,7 @@ pub(crate) enum AppEvent {
     IconsResolved { item_ids: Vec<String> },
     CommandState { command: CommandId, state: CommandState },
     ClipboardPreview { id: i64, preview: ClipPreview },
+    Files { query: String, result: Result<Vec<FileEntry>, String> },
     ToggleRoot { previous_foreground: Option<isize> },
     ActivateRoot { previous_foreground: Option<isize> },
     ActivateView { view: LauncherViewId, previous_foreground: Option<isize> },
@@ -82,6 +89,9 @@ impl std::fmt::Debug for AppEvent {
                 .finish(),
             Self::ClipboardPreview { id, .. } => {
                 f.debug_struct("ClipboardPreview").field("id", id).finish_non_exhaustive()
+            }
+            Self::Files { result, .. } => {
+                f.debug_tuple("Files").field(&result.as_ref().map(Vec::len)).finish()
             }
             Self::ToggleRoot { previous_foreground } => f
                 .debug_struct("ToggleRoot")
@@ -148,9 +158,15 @@ pub(crate) fn launch_target_as_administrator(
 }
 
 /// # Errors
+/// Returns an error when the file is gone or nothing can open it.
+pub(crate) fn open_file(path: &str) -> Result<(), String> {
+    open_with_default_application(path)
+}
+
+/// # Errors
 /// Returns an error when File Explorer cannot be opened.
-pub(crate) fn reveal_in_explorer(executable_path: &str) -> Result<(), String> {
-    reveal_application_in_explorer(executable_path)
+pub(crate) fn reveal_in_explorer(path: &str) -> Result<(), String> {
+    reveal_application_in_explorer(path)
 }
 
 fn platform_target(target: &LaunchTarget) -> ApplicationTarget {
@@ -177,21 +193,30 @@ pub(crate) fn activate_root(native_hwnd: &AtomicIsize, ui_events: &EventSink) {
 pub(crate) struct UiRuntime {
     pub worker: ClipboardWorker,
     pub applications: ApplicationsWorker,
+    pub files: FilesWorker,
 }
 
 #[cfg(test)]
 impl UiRuntime {
     /// Workers that only record what the interface asks for.
-    pub(crate) fn recording()
-    -> (Self, mpsc::Receiver<WorkerCommand>, mpsc::Receiver<ApplicationCommand>) {
-        let (sender, commands) = mpsc::channel();
-        let (application_sender, application_commands) = mpsc::channel();
+    pub(crate) fn recording() -> (Self, RecordedCommands) {
+        let (clipboard_sender, clipboard) = mpsc::channel();
+        let (application_sender, applications) = mpsc::channel();
+        let (file_sender, files) = mpsc::channel();
         let runtime = Self {
-            worker: ClipboardWorker { sender },
+            worker: ClipboardWorker { sender: clipboard_sender },
             applications: ApplicationsWorker { sender: application_sender },
+            files: FilesWorker { sender: file_sender },
         };
-        (runtime, commands, application_commands)
+        (runtime, RecordedCommands { clipboard, applications, files })
     }
+}
+
+#[cfg(test)]
+pub(crate) struct RecordedCommands {
+    pub clipboard: mpsc::Receiver<WorkerCommand>,
+    pub applications: mpsc::Receiver<ApplicationCommand>,
+    pub files: mpsc::Receiver<FileCommand>,
 }
 
 #[cfg(test)]

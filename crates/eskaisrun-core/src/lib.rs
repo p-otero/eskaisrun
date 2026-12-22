@@ -3,6 +3,7 @@
 use std::fmt;
 
 pub mod clipboard;
+pub mod files;
 
 /// Identifies the high-level source of a launcher result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub enum ProviderKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandId {
     ClipboardHistory,
+    SearchFiles,
 }
 
 impl CommandId {
@@ -24,6 +26,7 @@ impl CommandId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ClipboardHistory => "clipboard-history",
+            Self::SearchFiles => "search-files",
         }
     }
 }
@@ -40,6 +43,7 @@ pub enum LauncherViewId {
     #[default]
     RootSearch,
     ClipboardHistory,
+    SearchFiles,
 }
 
 /// Where a dedicated view was opened from.
@@ -188,8 +192,18 @@ pub const CLIPBOARD_HISTORY_COMMAND: CommandDefinition = CommandDefinition {
     target: CommandTarget::View(LauncherViewId::ClipboardHistory),
 };
 
+/// Files have their own view for the same reason: a long list would bury the applications.
+pub const SEARCH_FILES_COMMAND: CommandDefinition = CommandDefinition {
+    id: CommandId::SearchFiles,
+    name: "Search Files",
+    category: CommandCategory::Utilities,
+    icon: Some("F"),
+    target: CommandTarget::View(LauncherViewId::SearchFiles),
+};
+
 /// Built-in commands currently discoverable from Root Search.
-pub const BUILTIN_COMMANDS: [CommandDefinition; 1] = [CLIPBOARD_HISTORY_COMMAND];
+pub const BUILTIN_COMMANDS: [CommandDefinition; 2] =
+    [CLIPBOARD_HISTORY_COMMAND, SEARCH_FILES_COMMAND];
 
 /// Current interaction mode inside a launcher view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -232,6 +246,7 @@ pub struct LauncherState {
     view_origin: ViewOrigin,
     root_query: String,
     clipboard_query: String,
+    files_query: String,
     mode: LauncherMode,
     selected_result: usize,
     selected_action: usize,
@@ -243,6 +258,15 @@ impl LauncherState {
         match self.active_view {
             LauncherViewId::RootSearch => &self.root_query,
             LauncherViewId::ClipboardHistory => &self.clipboard_query,
+            LauncherViewId::SearchFiles => &self.files_query,
+        }
+    }
+
+    const fn query_mut(&mut self) -> &mut String {
+        match self.active_view {
+            LauncherViewId::RootSearch => &mut self.root_query,
+            LauncherViewId::ClipboardHistory => &mut self.clipboard_query,
+            LauncherViewId::SearchFiles => &mut self.files_query,
         }
     }
 
@@ -294,8 +318,9 @@ impl LauncherState {
         self.selected_result = 0;
         self.selected_action = 0;
 
-        if view == LauncherViewId::ClipboardHistory {
-            self.clipboard_query.clear();
+        // Root Search keeps its query for when the view closes.
+        if view != LauncherViewId::RootSearch {
+            self.query_mut().clear();
         }
     }
 
@@ -307,10 +332,7 @@ impl LauncherState {
     ) -> LauncherEffect {
         match command {
             LauncherCommand::SetQuery(query) => {
-                match self.active_view {
-                    LauncherViewId::RootSearch => self.root_query = query,
-                    LauncherViewId::ClipboardHistory => self.clipboard_query = query,
-                }
+                *self.query_mut() = query;
                 self.mode = LauncherMode::Search;
                 self.selected_result = 0;
                 self.selected_action = 0;
@@ -401,7 +423,7 @@ impl LauncherState {
         match (self.active_view, self.view_origin) {
             (LauncherViewId::RootSearch, _) => LauncherEffect::None,
             (_, ViewOrigin::DirectHotkey) => LauncherEffect::Hide,
-            (LauncherViewId::ClipboardHistory, ViewOrigin::RootSearch) => {
+            (_, ViewOrigin::RootSearch) => {
                 self.active_view = LauncherViewId::RootSearch;
                 self.mode = LauncherMode::Search;
                 self.selected_result = 0;
@@ -419,17 +441,14 @@ impl LauncherState {
         }
 
         if !self.query().is_empty() {
-            match self.active_view {
-                LauncherViewId::RootSearch => self.root_query.clear(),
-                LauncherViewId::ClipboardHistory => self.clipboard_query.clear(),
-            }
+            self.query_mut().clear();
             self.selected_result = 0;
             return LauncherEffect::ClearQuery;
         }
 
         match (self.active_view, self.view_origin) {
             (LauncherViewId::RootSearch, _) | (_, ViewOrigin::DirectHotkey) => LauncherEffect::Hide,
-            (LauncherViewId::ClipboardHistory, ViewOrigin::RootSearch) => {
+            (_, ViewOrigin::RootSearch) => {
                 self.active_view = LauncherViewId::RootSearch;
                 self.mode = LauncherMode::Search;
                 self.selected_result = 0;
@@ -459,13 +478,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clipboard_history_is_a_root_command() {
-        assert_eq!(BUILTIN_COMMANDS.len(), 1);
-        assert_eq!(BUILTIN_COMMANDS[0].id, CommandId::ClipboardHistory);
+    fn every_command_opens_its_own_view() {
+        let views = BUILTIN_COMMANDS.map(|command| {
+            let CommandTarget::View(view) = command.target;
+            (command.id.as_str(), view)
+        });
         assert_eq!(
-            BUILTIN_COMMANDS[0].target,
-            CommandTarget::View(LauncherViewId::ClipboardHistory)
+            views,
+            [
+                ("clipboard-history", LauncherViewId::ClipboardHistory),
+                ("search-files", LauncherViewId::SearchFiles),
+            ]
         );
+    }
+
+    #[test]
+    fn each_view_keeps_its_own_query() {
+        let mut state = LauncherState::default();
+        state.dispatch(LauncherCommand::SetQuery("files".into()), 1, 0);
+        state.open_view(LauncherViewId::SearchFiles, ViewOrigin::RootSearch);
+        assert_eq!(state.query(), "");
+
+        state.dispatch(LauncherCommand::SetQuery("report".into()), 0, 0);
+        assert_eq!(state.dispatch(LauncherCommand::Escape, 0, 0), LauncherEffect::ClearQuery);
+        assert_eq!(
+            state.dispatch(LauncherCommand::Escape, 0, 0),
+            LauncherEffect::ViewChanged(LauncherViewId::RootSearch)
+        );
+        assert_eq!(state.query(), "files");
     }
 
     #[test]

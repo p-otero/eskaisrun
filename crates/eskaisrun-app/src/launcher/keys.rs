@@ -1,7 +1,7 @@
 //! Keys that work anywhere in the launcher window.
 
 use super::{
-    ClipAction, ClipFilter, Key, KeyEvent, Launcher, LauncherCommand, LauncherEffect,
+    ClipAction, ClipFilter, FileAction, Key, KeyEvent, Launcher, LauncherCommand, LauncherEffect,
     LauncherViewId, PAGE_ROWS, RootItemAction, Tx,
 };
 
@@ -39,10 +39,11 @@ impl Launcher {
 
         let mods = ev.mods;
         let plain = !(mods.cmd || mods.alt || mods.shift || mods.logo);
-        let clipboard = self.state.active_view() == LauncherViewId::ClipboardHistory;
+        let view = self.state.active_view();
+        let clipboard = view == LauncherViewId::ClipboardHistory;
         match &ev.key {
             Key::Tab => self.toggle_actions(),
-            Key::Enter if mods.cmd && !clipboard => {
+            Key::Enter if mods.cmd && view == LauncherViewId::RootSearch => {
                 self.run_shortcut(RootItemAction::RunAsAdministrator);
             }
             Key::Enter => {
@@ -71,15 +72,44 @@ impl Launcher {
     }
 
     fn on_command(&mut self, letter: char, shift: bool) -> bool {
-        let clipboard = self.state.active_view() == LauncherViewId::ClipboardHistory;
+        if (letter, shift) == ('k', false) {
+            self.toggle_actions();
+            return true;
+        }
+        match self.state.active_view() {
+            LauncherViewId::RootSearch if (letter, shift) == ('f', true) => {
+                self.run_shortcut(RootItemAction::ShowInExplorer);
+                true
+            }
+            LauncherViewId::RootSearch => false,
+            LauncherViewId::ClipboardHistory => self.on_clip_command(letter, shift),
+            LauncherViewId::SearchFiles => self.on_file_command(letter, shift),
+        }
+    }
+
+    fn on_file_command(&mut self, letter: char, shift: bool) -> bool {
         match (letter, shift) {
-            ('k', false) => self.toggle_actions(),
-            ('f', true) if !clipboard => self.run_shortcut(RootItemAction::ShowInExplorer),
-            ('c', false) if clipboard => self.run_clip_action(ClipAction::Copy),
-            ('p', false) if clipboard => self.run_clip_action(ClipAction::TogglePin),
-            ('l', false) if clipboard => self.run_clip_action(ClipAction::SetLabel),
-            ('d', false) if clipboard => self.run_clip_action(ClipAction::Delete),
-            ('1'..='6', false) if clipboard => {
+            ('f', true) => self.run_file_action(FileAction::ShowInExplorer),
+            ('c', false) => {
+                let (start, end) = self.input.range();
+                if start != end {
+                    // The search field copies the selected part of the query.
+                    return false;
+                }
+                self.run_file_action(FileAction::CopyPath);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_clip_command(&mut self, letter: char, shift: bool) -> bool {
+        match (letter, shift) {
+            ('c', false) => self.run_clip_action(ClipAction::Copy),
+            ('p', false) => self.run_clip_action(ClipAction::TogglePin),
+            ('l', false) => self.run_clip_action(ClipAction::SetLabel),
+            ('d', false) => self.run_clip_action(ClipAction::Delete),
+            ('1'..='6', false) => {
                 let filter = ('1'..).zip(ClipFilter::ALL).find(|(digit, _)| *digit == letter);
                 if let Some((_, filter)) = filter {
                     self.set_filter(filter);
@@ -100,10 +130,7 @@ impl Launcher {
         let selected = self.state.selected_result();
         let next = if down { selected + PAGE_ROWS } else { selected.saturating_sub(PAGE_ROWS) };
         self.state.select_result(next, self.visible_count());
-        match self.state.active_view() {
-            LauncherViewId::RootSearch => self.request_icons(),
-            LauncherViewId::ClipboardHistory => self.request_preview(),
-        }
+        self.on_selection();
     }
 
     /// Run an application action from its shortcut when the selected item offers it.

@@ -69,7 +69,7 @@ or a secondary action with:
 
 ### P2 — File search
 
-- Windows: Everything IPC provider.
+- Windows: the index Windows Search already keeps ([ADR 0005](adr/0005-windows-search-index.md)). Everything can come later as an option.
 - Linux: FFF provider.
 - File search should not require EskaisRun to maintain a complete filesystem index on Windows.
 
@@ -313,7 +313,7 @@ At this point EskaisRun should already be useful daily.
 
 ### M4 — Files
 
-- Everything IPC on Windows
+- Search Files command over the Windows Search index
 - FFF on Linux / portable fallback
 
 ### M5 — Linux

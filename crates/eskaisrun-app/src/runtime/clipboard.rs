@@ -26,6 +26,7 @@ pub(crate) enum WorkerCommand {
     Delete(i64),
     ClearUnpinned,
     Copy(i64),
+    CopyText(String),
     Paste { id: i64, launcher: isize, target: isize },
     LoadPreview { id: i64, bounds: (u32, u32) },
     SaveCommandHotkey { command: CommandId, hotkey: Option<StoredCommandHotkey> },
@@ -69,6 +70,10 @@ impl ClipboardWorker {
 
     pub(crate) fn copy(&self, id: i64) {
         self.send(WorkerCommand::Copy(id));
+    }
+
+    pub(crate) fn copy_text(&self, text: String) {
+        self.send(WorkerCommand::CopyText(text));
     }
 
     /// Copy the entry and paste it into `target` once the launcher window is hidden.
@@ -177,6 +182,11 @@ fn run_clipboard_command(
         WorkerCommand::Copy(id) => {
             copy_entry(store, id)?;
             ui_events.status("Copied");
+        }
+        WorkerCommand::CopyText(copied) => {
+            write_clipboard(ClipboardWrite::Text(&copied))?;
+            ui_events.status("Copied");
+            return Ok(());
         }
         WorkerCommand::Paste { id, launcher, target } => {
             copy_entry(store, id)?;

@@ -14,7 +14,7 @@ Use a small provider model feeding a unified ranking layer.
 - Apps, clipboard and secret metadata become in-memory search candidates.
 - Nucleo is the planned fuzzy matcher for unified candidates.
 - Frecency is owned by EskaisRun and combined with fuzzy score/provider weighting.
-- Windows file search delegates to Everything IPC later rather than duplicating its filesystem index.
+- Windows file search delegates to an existing index rather than keeping its own. [ADR 0005](0005-windows-search-index.md) chooses Windows Search; this ADR first named Everything.
 - Linux/file fallback can evaluate FFF later behind the same file-provider boundary.
 
 Provider implementations must not leak into UI state.

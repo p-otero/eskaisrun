@@ -118,6 +118,16 @@ try {
     Send-EskaisRunChord -VirtualKey 0x53 -Modifiers @(0x11, 0x12) # Ctrl+Alt+S
     Save-Scenario "09" "command-hotkey"
 
+    # Without the Windows Search service, as on CI machines, the view says so.
+    Send-EskaisRunKey -VirtualKey 0x1B # Escape: clear query
+    Wait-EskaisRunRedraw -Handle $handle -After "clearing the query"
+    Send-EskaisRunText -Text "search files"
+    Wait-EskaisRunRedraw -Handle $handle -After "searching for the command"
+    Send-EskaisRunKey -VirtualKey 0x0D # Enter
+    Save-Scenario "10" "search-files"
+    Send-EskaisRunText -Text "report"
+    Save-Scenario "11" "search-files-query"
+
     # The recorded shortcut opens Clipboard History while another application has the focus.
     Hide-EskaisRunWindow -Handle $handle
     Wait-EskaisRunHidden -Process $process
@@ -126,7 +136,14 @@ try {
     Send-EskaisRunChord -VirtualKey 0x53 -Modifiers @(0x11, 0x12) # Ctrl+Alt+S
     $handle = Wait-EskaisRunWindow -Process $process
     Wait-EskaisRunFocus -Handle $handle
-    Save-Scenario "10" "global-shortcut"
+    Save-Scenario "12" "global-shortcut"
+
+    # Behind another window, the shortcut brings the launcher back. In front, it closes it.
+    Set-EskaisRunForeground -Handle $other.Handle
+    Send-EskaisRunChord -VirtualKey 0x53 -Modifiers @(0x11, 0x12) # Ctrl+Alt+S
+    Wait-EskaisRunFocus -Handle (Wait-EskaisRunWindow -Process $process)
+    Send-EskaisRunChord -VirtualKey 0x53 -Modifiers @(0x11, 0x12) # Ctrl+Alt+S
+    Wait-EskaisRunHidden -Process $process
 
     [pscustomobject]@{
         Runner = $env:RUNNER_NAME

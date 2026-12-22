@@ -1,6 +1,7 @@
 //! Launcher state: what the window shows and how it follows events.
 
 mod actions;
+mod files;
 mod icon_cache;
 mod keys;
 
@@ -18,6 +19,7 @@ use eskaisrun_core::{
     LauncherState, LauncherViewId, RootConfigAction, RootItemAction, RootItemKey, RootItemKind,
     RootItemTraits, ViewOrigin,
     clipboard::{ClipAction, ClipFilter, ClipSection, clip_actions},
+    files::FileAction,
     root_item_actions,
 };
 use eskaisrun_providers::{
@@ -35,6 +37,7 @@ use crate::{
     text::{Clock, shortcut_from_key},
 };
 
+pub(crate) use files::{FileResults, FileSearch};
 use icon_cache::IconCache;
 
 /// Element key of the search field.
@@ -81,6 +84,7 @@ pub(crate) struct Launcher {
     pub clip_rows: Vec<ClipRow>,
     pub filter: ClipFilter,
     pub root_results: Vec<RootItem>,
+    pub files: FileResults,
     pub applications_loading: bool,
     pub icons: IconCache,
     pub recording_hotkey: Option<RootItemKey>,
@@ -119,6 +123,7 @@ impl Launcher {
             clip_rows: Vec::new(),
             filter: ClipFilter::All,
             root_results: Vec::new(),
+            files: FileResults::default(),
             applications_loading: startup.initial_applications.is_empty(),
             icons: IconCache::new(ICON_CACHE_CAPACITY),
             recording_hotkey: None,
@@ -182,8 +187,9 @@ impl Launcher {
                     self.preview = Some((id, preview));
                 }
             }
+            AppEvent::Files { query, result } => self.on_files(&query, result),
             AppEvent::ToggleRoot { previous_foreground } => {
-                if self.window.as_ref().is_some_and(AppHandle::is_visible) {
+                if self.in_front(previous_foreground) {
                     self.hide();
                 } else {
                     self.activate_root(previous_foreground, tx);
@@ -193,14 +199,24 @@ impl Launcher {
                 self.activate_root(previous_foreground, tx);
             }
             AppEvent::ActivateView { view, previous_foreground } => {
-                self.state.open_view(view, ViewOrigin::DirectHotkey);
-                self.filter = ClipFilter::All;
-                self.show(previous_foreground, tx);
+                if self.state.active_view() == view && self.in_front(previous_foreground) {
+                    self.hide();
+                } else {
+                    self.state.open_view(view, ViewOrigin::DirectHotkey);
+                    self.filter = ClipFilter::All;
+                    self.show(previous_foreground, tx);
+                }
             }
             AppEvent::Hide => self.hide(),
             AppEvent::Quit => tx.quit(),
             AppEvent::Status(status) => self.status = status,
         }
+    }
+
+    /// Whether the launcher is what the user is looking at, so its shortcut should close it.
+    /// Behind another window, the shortcut brings it to the front instead.
+    fn in_front(&self, previous_foreground: Option<isize>) -> bool {
+        previous_foreground.is_none() && self.window.as_ref().is_some_and(AppHandle::is_visible)
     }
 
     fn activate_root(&mut self, previous_foreground: Option<isize>, tx: &mut Tx) {
@@ -236,6 +252,7 @@ impl Launcher {
         self.editing = None;
         self.confirm_clear = false;
         self.release_preview();
+        self.release_files();
         if let Some(window) = &self.window {
             // Closing instead of hiding frees the window's memory. Opening it again takes a moment
             // more, but the launcher spends most of its life out of sight.
@@ -268,9 +285,14 @@ impl Launcher {
     }
 
     fn refresh(&mut self) {
-        match self.state.active_view() {
+        let view = self.state.active_view();
+        if view != LauncherViewId::SearchFiles {
+            self.release_files();
+        }
+        match view {
             LauncherViewId::RootSearch => self.refresh_root(),
             LauncherViewId::ClipboardHistory => self.refresh_clips(),
+            LauncherViewId::SearchFiles => self.refresh_files(),
         }
     }
 
@@ -396,6 +418,7 @@ impl Launcher {
         match self.state.active_view() {
             LauncherViewId::RootSearch => self.root_results.len(),
             LauncherViewId::ClipboardHistory => self.clips.len(),
+            LauncherViewId::SearchFiles => self.files.entries.len(),
         }
     }
 
@@ -447,20 +470,19 @@ impl Launcher {
             LauncherViewId::ClipboardHistory => {
                 self.selected_clip().map_or(0, |entry| clip_actions(entry.pinned).len())
             }
+            LauncherViewId::SearchFiles => {
+                self.selected_file().map_or(0, |_| FileAction::ALL.len())
+            }
         }
     }
 
     fn dispatch(&mut self, command: LauncherCommand) -> LauncherEffect {
         let selected = self.state.selected_result();
-        let view = self.state.active_view();
         let effect = self.state.dispatch(command, self.visible_count(), self.action_count());
         match effect {
             LauncherEffect::None => {
                 if self.state.selected_result() != selected {
-                    match view {
-                        LauncherViewId::RootSearch => self.request_icons(),
-                        LauncherViewId::ClipboardHistory => self.request_preview(),
-                    }
+                    self.on_selection();
                 }
             }
             LauncherEffect::ClearQuery | LauncherEffect::ViewChanged(_) => {
@@ -504,10 +526,16 @@ impl Launcher {
             self.dispatch(LauncherCommand::Execute);
         } else {
             self.state.select_result(index, self.visible_count());
-            match self.state.active_view() {
-                LauncherViewId::RootSearch => self.request_icons(),
-                LauncherViewId::ClipboardHistory => self.request_preview(),
-            }
+            self.on_selection();
+        }
+    }
+
+    /// Load what the newly selected row and its neighbours show.
+    fn on_selection(&mut self) {
+        match self.state.active_view() {
+            LauncherViewId::RootSearch => self.request_icons(),
+            LauncherViewId::ClipboardHistory => self.request_preview(),
+            LauncherViewId::SearchFiles => {}
         }
     }
 

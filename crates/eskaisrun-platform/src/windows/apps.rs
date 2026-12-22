@@ -25,8 +25,8 @@ use windows::{
         },
         System::Com::StructuredStorage::IPropertyBag2,
         System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoTaskMemFree, CoUninitialize, IPersistFile, IStream, STGM_READ, STREAM_SEEK_SET,
+            CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, IStream,
+            STGM_READ, STREAM_SEEK_SET,
         },
         UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName,
         UI::Shell::{
@@ -39,6 +39,8 @@ use windows::{
     },
     core::{HSTRING, Interface as _, PCWSTR, PWSTR, Result as WinResult},
 };
+
+use super::com::ComApartment;
 
 const ICON_SIZE: i32 = 32;
 const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
@@ -658,7 +660,7 @@ fn read_stream(stream: &IStream) -> Result<Vec<u8>, String> {
     if bytes.is_empty() { Err("Icon stream is empty".to_owned()) } else { Ok(bytes) }
 }
 
-fn shell_execute(
+pub(super) fn shell_execute(
     file: &str,
     parameters: Option<&str>,
     verb: Option<&str>,
@@ -742,33 +744,6 @@ thread_local! {
 #[cfg(test)]
 fn enumeration_count() -> usize {
     ENUMERATIONS.with(std::cell::Cell::get)
-}
-
-struct ComApartment {
-    uninitialize: bool,
-}
-
-impl ComApartment {
-    fn enter() -> Result<Self, String> {
-        // SAFETY: it only affects this thread, and a success is balanced on drop.
-        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if result.is_err() {
-            if result == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
-                return Ok(Self { uninitialize: false });
-            }
-            return Err(format!("COM could not be initialized: {result:?}"));
-        }
-        Ok(Self { uninitialize: true })
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        if self.uninitialize {
-            // SAFETY: it balances the successful `CoInitializeEx` of this value.
-            unsafe { CoUninitialize() }
-        }
-    }
 }
 
 #[cfg(test)]

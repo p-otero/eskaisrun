@@ -47,9 +47,10 @@ foreach ($file in Get-ChildItem crates -Recurse -Filter *.rs) {
     }
 }
 
-$view = Get-Content -Raw crates/eskaisrun-app/src/view.rs
-if ($view -match $forbiddenInView) {
-    $violations += "view.rs: may not use '$($Matches[0])'"
+foreach ($file in Get-ChildItem crates/eskaisrun-app/src/view.rs, crates/eskaisrun-app/src/view/*.rs) {
+    if ((Get-Content -Raw $file.FullName) -match $forbiddenInView) {
+        $violations += "$($file.Name): may not use '$($Matches[0])'"
+    }
 }
 
 if ($violations.Count -gt 0) {

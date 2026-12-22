@@ -1,10 +1,13 @@
 //! What the launcher window draws. Reads the state, never changes it.
 
+mod files;
+
 use std::borrow::Cow;
 
 use eskaisrun_core::{
-    LauncherMode, LauncherViewId, RootConfigAction, RootItemAction,
+    CommandId, LauncherMode, LauncherViewId, RootConfigAction, RootItemAction,
     clipboard::{ClipAction, ClipFilter, ClipKind, clip_actions, parse_color},
+    files::FileAction,
 };
 use eskaisrun_providers::{
     applications::ApplicationPackaging, clipboard::ClipboardEntry, root_search::RootItem,
@@ -91,32 +94,41 @@ fn paint(pick: impl FnOnce(&Palette) -> Color) -> Color {
 }
 
 pub(crate) fn view(launcher: &Launcher, _: &mut Cx<Launcher>) -> El {
-    let clipboard = launcher.state.active_view() == LauncherViewId::ClipboardHistory;
-    let content = if clipboard { clipboard_content(launcher) } else { root_content(launcher) };
+    let view = launcher.state.active_view();
+    let content = match view {
+        LauncherViewId::RootSearch => root_content(launcher),
+        LauncherViewId::ClipboardHistory => clipboard_content(launcher),
+        LauncherViewId::SearchFiles => files::files_content(launcher),
+    };
     let mut root = col()
         .key("launcher")
         .w_full()
         .h_full()
         .fill(paint(|c| c.popover))
-        .child(search_bar(launcher, clipboard))
+        .child(search_bar(launcher, view))
         .child(separator());
-    if clipboard {
+    if view == LauncherViewId::ClipboardHistory {
         root = root.child(filter_bar(launcher));
     }
-    root = root.child(content).child(separator()).child(footer(launcher, clipboard));
+    root = root.child(content).child(separator()).child(footer(launcher, view));
     if launcher.state.mode() == LauncherMode::Actions {
         root = root.child(action_panel(launcher));
     }
     root
 }
 
-fn search_bar(launcher: &Launcher, clipboard: bool) -> El {
+fn search_bar(launcher: &Launcher, view: LauncherViewId) -> El {
     let (glyph, placeholder) = match (&launcher.editing, &launcher.recording_hotkey) {
         (Some(Editing::Alias(_)), _) => (&icons::SEARCH, "Alias"),
         (Some(Editing::ClipLabel(_)), _) => (&icons::PIN, "Label for this item"),
         (None, Some(_)) => (&icons::SEARCH, "Press the new shortcut…"),
-        (None, None) if clipboard => (&icons::CLIPBOARD_LIST, "Search clipboard history…"),
-        (None, None) => (&icons::SEARCH, "Search EskaisRun…"),
+        (None, None) => match view {
+            LauncherViewId::RootSearch => (&icons::SEARCH, "Search EskaisRun…"),
+            LauncherViewId::ClipboardHistory => {
+                (&icons::CLIPBOARD_LIST, "Search clipboard history…")
+            }
+            LauncherViewId::SearchFiles => (&icons::FILE_SEARCH, "Search files by name…"),
+        },
     };
     let field = text_input(&launcher.input, ENTRY)
         .key(QUERY)
@@ -496,14 +508,18 @@ fn root_icon(launcher: &Launcher, item: &RootItem) -> El {
         return tile.pixels_fit(icon, SurfaceFit::Fit);
     }
     let tile = tile.center();
-    if command_for_key(&item.key).is_some() {
-        return tile.child(icon(&icons::CLIPBOARD_LIST, ICON_SIZE).color(paint(|c| c.foreground)));
+    if let Some(command) = command_for_key(&item.key) {
+        let glyph = match command {
+            CommandId::ClipboardHistory => &icons::CLIPBOARD_LIST,
+            CommandId::SearchFiles => &icons::FILE_SEARCH,
+        };
+        return tile.child(icon(glyph, ICON_SIZE).color(paint(|c| c.foreground)));
     }
     let tile = tile.radius(6.0).fill(paint(|c| c.muted));
     tile.child(text(fallback_glyph(&item.title)).font(CAPTION).color(paint(|c| c.muted_foreground)))
 }
 
-fn footer(launcher: &Launcher, clipboard: bool) -> El {
+fn footer(launcher: &Launcher, view: LauncherViewId) -> El {
     let hint = |key: &str, label: &'static str| {
         row()
             .gap(6.0)
@@ -524,7 +540,7 @@ fn footer(launcher: &Launcher, clipboard: bool) -> El {
     if launcher.editing.is_some() || launcher.recording_hotkey.is_some() {
         return bar.child(hint("Esc", "Cancel"));
     }
-    if clipboard {
+    if view == LauncherViewId::ClipboardHistory {
         bar = bar.child(hint("Ctrl+P", "Pin")).child(hint("Enter", "Paste"));
     } else {
         bar = bar.child(hint("Enter", "Open"));
@@ -602,6 +618,9 @@ fn action_panel(launcher: &Launcher) -> El {
                     .map(|action| clip_menu_item(action, entry.pinned, launcher.confirm_clear))
                     .collect()
             })
+        }
+        LauncherViewId::SearchFiles => {
+            FileAction::ALL.into_iter().map(files::file_menu_item).collect()
         }
     };
     let selected = launcher.state.selected_action();

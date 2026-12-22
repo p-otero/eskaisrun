@@ -3,6 +3,7 @@
 pub mod applications;
 pub mod clipboard;
 pub mod clipboard_image;
+pub mod files;
 pub mod nucleo_index;
 pub mod root_search;
 pub mod storage;

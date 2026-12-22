@@ -1,13 +1,11 @@
-use std::sync::mpsc::Receiver;
-
 use eskaisrun_core::clipboard::ClipKind;
-use eskaisrun_providers::clipboard::ClipboardImage;
+use eskaisrun_providers::{clipboard::ClipboardImage, files::FileEntry};
 use rune::{App, Env, Mods, Pixels, Runtime};
 
 use super::*;
 use crate::{
     app_spec,
-    runtime::{ApplicationCommand, WorkerCommand},
+    runtime::{ApplicationCommand, FileCommand, RecordedCommands, WorkerCommand},
     view::WINDOW_SIZE,
 };
 
@@ -18,13 +16,12 @@ const NOW: i64 = 1_797_940_800_000;
 /// The real view and keys, without a window, with workers that only record requests.
 struct Harness {
     ui: Runtime<Launcher>,
-    clipboard: Receiver<WorkerCommand>,
-    applications: Receiver<ApplicationCommand>,
+    commands: RecordedCommands,
 }
 
 impl Harness {
     fn new(clips: Vec<ClipboardEntry>) -> Self {
-        let (runtime, clipboard, applications) = UiRuntime::recording();
+        let (runtime, commands) = UiRuntime::recording();
         let launcher = Launcher::new(LauncherStartup {
             initial_clipboard: clips,
             initial_applications: vec![application("editor", "Code Editor")],
@@ -38,7 +35,7 @@ impl Harness {
             .init(move || launcher)
             .on_key_capture(Launcher::on_key)
             .headless_runtime(WINDOW_SIZE, Env::default());
-        let mut harness = Self { ui, clipboard, applications };
+        let mut harness = Self { ui, commands };
         harness.frame();
         harness
     }
@@ -98,7 +95,7 @@ impl Harness {
     }
 
     fn sent(&self) -> Vec<WorkerCommand> {
-        self.clipboard.try_iter().collect()
+        self.commands.clipboard.try_iter().collect()
     }
 }
 
@@ -180,7 +177,7 @@ fn the_clipboard_opens_from_root_search_and_escape_goes_back() {
     assert!(harness.drawn("root-list"));
     // The visible application asked for its icon.
     assert!(matches!(
-        harness.applications.try_recv(),
+        harness.commands.applications.try_recv(),
         Ok(ApplicationCommand::RequestIcons(requests)) if requests[0] == "editor"
     ));
 
@@ -359,4 +356,126 @@ fn deleting_an_entry_selects_the_one_that_takes_its_place() {
     harness.event(AppEvent::ClipboardSnapshot(vec![clip(1, "one"), clip(3, "three")]));
 
     assert_eq!(harness.selected(), Some(3));
+}
+
+fn file(name: &str) -> FileEntry {
+    FileEntry { path: format!(r"C:\nowhere\{name}"), is_folder: false, modified_at: NOW - DAY }
+}
+
+impl Harness {
+    /// Search Files open, with an answer to its first request.
+    fn files(names: &[&str]) -> Self {
+        let mut harness = Self::new(Vec::new());
+        harness.event(AppEvent::ActivateView {
+            view: LauncherViewId::SearchFiles,
+            previous_foreground: Some(7),
+        });
+        harness.answer("", names);
+        harness
+    }
+
+    fn answer(&mut self, query: &str, names: &[&str]) {
+        let result = Ok(names.iter().map(|name| file(name)).collect());
+        self.event(AppEvent::Files { query: query.to_owned(), result });
+    }
+
+    fn type_query(&mut self, query: &str) {
+        self.ui.update(|launcher, _| {
+            launcher.input = TextEdit::new(query);
+            launcher.on_query();
+        });
+        self.frame();
+    }
+
+    fn file_requests(&self) -> Vec<FileCommand> {
+        self.commands.files.try_iter().collect()
+    }
+}
+
+#[test]
+fn files_are_searched_only_while_their_view_is_open() {
+    let mut harness = Harness::files(&["a.txt", "b.txt"]);
+    assert!(harness.drawn(r"C:\nowhere\a.txt") && harness.drawn(r"C:\nowhere\b.txt"));
+    harness.type_query("b");
+    assert_eq!(
+        harness.file_requests(),
+        [FileCommand::Search(String::new()), FileCommand::Search("b".to_owned())]
+    );
+
+    harness.event(AppEvent::Hide);
+    harness.event(AppEvent::Hide);
+    assert_eq!(harness.file_requests(), [FileCommand::Release]);
+    assert_eq!(harness.ui.state.files.entries, Vec::new());
+
+    // An answer that arrives now has nowhere to go.
+    harness.answer("b", &["b.txt"]);
+    assert_eq!(harness.ui.state.files.entries, Vec::new());
+}
+
+#[test]
+fn another_view_closes_the_file_index() {
+    let mut harness = Harness::files(&["a.txt"]);
+    harness.file_requests();
+    harness.event(AppEvent::ActivateRoot { previous_foreground: Some(7) });
+
+    assert_eq!(harness.file_requests(), [FileCommand::Release]);
+    assert!(harness.drawn("root-list"));
+}
+
+#[test]
+fn answers_to_older_queries_are_dropped() {
+    let mut harness = Harness::files(&["a.txt"]);
+    harness.type_query("re");
+    harness.type_query("report");
+    harness.answer("re", &["red.txt"]);
+    // The previous files stay on screen until the right ones arrive.
+    assert_eq!(harness.ui.state.files.entries, [file("a.txt")]);
+
+    harness.answer("report", &["report.txt"]);
+    assert_eq!(harness.ui.state.selected_file(), Some(&file("report.txt")));
+}
+
+#[test]
+fn enter_waits_for_the_files_of_the_query() {
+    let mut harness = Harness::files(&["old.txt"]);
+    harness.type_query("new");
+    harness.press(Key::Enter);
+    assert_eq!(harness.ui.state.files.search, FileSearch::Running { open: true });
+
+    // The file does not exist, so opening it reports which one was tried.
+    harness.answer("new", &["new.txt"]);
+    assert!(harness.ui.state.status.starts_with("Could not open new.txt"));
+
+    // Changing the query takes the key back.
+    harness.type_query("other");
+    harness.press(Key::Enter);
+    harness.type_query("others");
+    assert_eq!(harness.ui.state.files.search, FileSearch::Running { open: false });
+}
+
+#[test]
+fn the_path_of_a_file_is_copied() {
+    let mut harness = Harness::files(&["a.txt", "b.txt"]);
+    harness.press(Key::Down);
+    harness.ctrl('c');
+    assert!(matches!(
+        &harness.sent()[..],
+        [WorkerCommand::CopyText(path)] if path == r"C:\nowhere\b.txt"
+    ));
+
+    harness.press(Key::Tab);
+    assert!(harness.drawn("action-2"));
+    harness.click("action-2");
+    assert!(matches!(harness.sent()[..], [WorkerCommand::CopyText(_)]));
+    assert!(!harness.drawn("actions"));
+}
+
+#[test]
+fn a_broken_index_says_so() {
+    let mut harness = Harness::files(&["a.txt"]);
+    harness.type_query("b");
+    harness.event(AppEvent::Files { query: "b".to_owned(), result: Err("off".to_owned()) });
+
+    assert_eq!(harness.ui.state.files.entries, Vec::new());
+    assert_eq!(harness.ui.state.files.search, FileSearch::Failed("off".to_owned()));
 }

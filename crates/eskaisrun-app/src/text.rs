@@ -1,5 +1,7 @@
 //! Text the launcher shows: one-line titles, dates, sizes and shortcuts.
 
+use std::sync::LazyLock;
+
 use eskaisrun_core::clipboard::ClipSection;
 use eskaisrun_platform::windows::local_offset_millis;
 use eskaisrun_providers::clipboard::{ClipboardEntry, StoredCommandHotkey, epoch_millis};
@@ -65,6 +67,22 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 pub(crate) fn one_line(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("(blank)");
     line.chars().take(TITLE_CHARS).map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// A folder without the part every path of the user shares: `~\Documents`.
+pub(crate) fn short_folder(folder: &str) -> String {
+    static HOME: LazyLock<String> =
+        LazyLock::new(|| std::env::var("USERPROFILE").unwrap_or_default());
+    shorten(folder, &HOME)
+}
+
+fn shorten(folder: &str, home: &str) -> String {
+    match folder.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('\\')) => {
+            format!("~{rest}")
+        }
+        _ => folder.to_owned(),
+    }
 }
 
 /// List title of an entry without its label.
@@ -157,6 +175,15 @@ mod tests {
         assert_eq!(byte_size(5 * 1_048_576), "5.0 MB");
         assert_eq!(count(1, "word"), "1 word");
         assert_eq!(count(0, "word"), "0 words");
+    }
+
+    #[test]
+    fn folders_of_the_user_are_shortened() {
+        let home = r"C:\Users\me";
+        assert_eq!(shorten(r"C:\Users\me\Documents", home), r"~\Documents");
+        assert_eq!(shorten(home, home), "~");
+        assert_eq!(shorten(r"C:\Users\merlin", home), r"C:\Users\merlin");
+        assert_eq!(shorten(r"D:\Work", ""), r"D:\Work");
     }
 
     #[test]

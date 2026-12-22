@@ -30,7 +30,7 @@ use rune::{
 };
 use runtime::{
     EventSink, PlatformRuntime, PlatformStartup, UiRuntime, start_applications_worker,
-    start_clipboard_worker,
+    start_clipboard_worker, start_files_worker,
 };
 
 fn requested_hotkey_binding() -> Option<LauncherHotkeyBinding> {
@@ -76,6 +76,8 @@ fn start_launcher(
         .map_err(|error| format!("failed to initialize Clipboard History: {error}"))?;
     let applications = start_applications_worker(ui_events.clone())
         .map_err(|error| format!("failed to initialize the application index: {error}"))?;
+    let files = start_files_worker(ui_events.clone())
+        .map_err(|error| format!("failed to initialize file search: {error}"))?;
     let platform = PlatformRuntime::start(PlatformStartup {
         worker: clipboard.worker.clone(),
         applications: applications.worker.clone(),
@@ -92,7 +94,7 @@ fn start_launcher(
         initial_clipboard: clipboard.entries,
         initial_applications: applications.entries,
         command_states: clipboard.command_states,
-        runtime: UiRuntime { worker: clipboard.worker, applications: applications.worker },
+        runtime: UiRuntime { worker: clipboard.worker, applications: applications.worker, files },
         native_hwnd: Arc::clone(native_hwnd),
         clock: text::Clock::system,
         search_notify: Arc::new(move || {

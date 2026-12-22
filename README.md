@@ -20,7 +20,7 @@ A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberatel
 - SQLite for clipboard history, frecency and settings
 - Windows APIs via `windows-rs`
 - KeePass/KDBX behind a `SecretProvider`
-- Everything IPC for Windows file search later
+- The Windows Search index for file search ([why](docs/adr/0005-windows-search-index.md))
 - FFF as a Linux / portable file-search provider later
 
 ## First milestone
@@ -31,6 +31,7 @@ A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberatel
 4. Full keyboard navigation.
 5. Action panel.
 6. Performance instrumentation from day one.
+7. File search by name.
 
 Then add KeePass/KDBX secrets.
 
