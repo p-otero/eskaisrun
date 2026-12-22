@@ -2,18 +2,20 @@
 
 use super::{
     ClipAction, ClipFilter, FileAction, Key, KeyEvent, Launcher, LauncherCommand, LauncherEffect,
-    LauncherViewId, PAGE_ROWS, RootItemAction, Tx,
+    LauncherViewId, PAGE_ROWS, RootItemAction, SnippetAction, Tx,
 };
 
 impl Launcher {
-    fn cancel(&mut self) {
+    fn cancel(&mut self, tx: &mut Tx) {
         if self.recording_hotkey.take().is_some() {
             "Shortcut recording cancelled".clone_into(&mut self.status);
+        } else if self.drafting() {
+            self.cancel_draft(tx);
         } else if self.editing.take().is_some() {
             "Editing cancelled".clone_into(&mut self.status);
             self.sync_input();
         } else {
-            self.confirm_clear = false;
+            self.confirming = None;
             self.dispatch(LauncherCommand::Escape);
         }
     }
@@ -22,12 +24,15 @@ impl Launcher {
     #[expect(clippy::wildcard_enum_match_arm, reason = "most keys belong to the search field")]
     pub(crate) fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if ev.key == Key::Escape {
-            self.cancel();
+            self.cancel(tx);
             return true;
         }
-        if let Some(key) = self.recording_hotkey.clone() {
-            self.record_hotkey(&key, ev, tx);
+        if let Some(owner) = self.recording_hotkey.clone() {
+            self.record_hotkey(&owner, ev, tx);
             return true;
+        }
+        if self.drafting() {
+            return self.on_editor_key(ev, tx);
         }
         if self.editing.is_some() {
             if ev.key == Key::Enter {
@@ -76,30 +81,48 @@ impl Launcher {
             self.toggle_actions();
             return true;
         }
+        if (letter, shift) == (',', false) {
+            if self.state.active_view() != LauncherViewId::Settings {
+                self.go_to(LauncherViewId::Settings);
+            }
+            return true;
+        }
         match self.state.active_view() {
             LauncherViewId::RootSearch if (letter, shift) == ('f', true) => {
                 self.run_shortcut(RootItemAction::ShowInExplorer);
                 true
             }
-            LauncherViewId::RootSearch => false,
+            LauncherViewId::RootSearch | LauncherViewId::Settings => false,
             LauncherViewId::ClipboardHistory => self.on_clip_command(letter, shift),
             LauncherViewId::SearchFiles => self.on_file_command(letter, shift),
+            LauncherViewId::Snippets => self.on_snippet_command(letter, shift),
         }
     }
 
     fn on_file_command(&mut self, letter: char, shift: bool) -> bool {
         match (letter, shift) {
             ('f', true) => self.run_file_action(FileAction::ShowInExplorer),
-            ('c', false) => {
-                let (start, end) = self.input.range();
-                if start != end {
-                    // The search field copies the selected part of the query.
-                    return false;
-                }
-                self.run_file_action(FileAction::CopyPath);
-            }
+            // With part of the query selected, the search field copies it.
+            ('c', false) if !self.query_selected() => self.run_file_action(FileAction::CopyPath),
             _ => return false,
         }
+        true
+    }
+
+    fn query_selected(&self) -> bool {
+        let (start, end) = self.input.range();
+        start != end
+    }
+
+    fn on_snippet_command(&mut self, letter: char, shift: bool) -> bool {
+        let action = match (letter, shift) {
+            ('c', false) if !self.query_selected() => SnippetAction::Copy,
+            ('e', false) => SnippetAction::Edit,
+            ('n', false) => SnippetAction::New,
+            ('d', false) => SnippetAction::Delete,
+            _ => return false,
+        };
+        self.run_snippet_action(action);
         true
     }
 
@@ -108,6 +131,7 @@ impl Launcher {
             ('c', false) => self.run_clip_action(ClipAction::Copy),
             ('p', false) => self.run_clip_action(ClipAction::TogglePin),
             ('l', false) => self.run_clip_action(ClipAction::SetLabel),
+            ('s', false) => self.run_clip_action(ClipAction::SaveAsSnippet),
             ('d', false) => self.run_clip_action(ClipAction::Delete),
             ('1'..='6', false) => {
                 let filter = ('1'..).zip(ClipFilter::ALL).find(|(digit, _)| *digit == letter);
@@ -121,7 +145,7 @@ impl Launcher {
     }
 
     fn step(&mut self, command: LauncherCommand) {
-        self.confirm_clear = false;
+        self.confirming = None;
         self.dispatch(command);
     }
 

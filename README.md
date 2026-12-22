@@ -8,7 +8,7 @@ A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberatel
 - **Instant** — the launcher should feel immediate when summoned and while typing.
 - **Small** — no Electron, no WebView, no Node runtime.
 - **Focused** — apps, clipboard, secrets first; everything else must justify its cost.
-- **Local-first** — clipboard and usage data stay local.
+- **Local-first** — clipboard and usage data stay local. The only request to the internet asks GitHub once a day for the latest version, and can be turned off.
 - **Do not reinvent cryptography** — secrets come from a dedicated provider such as KeePass/KDBX.
 
 ## Stack
@@ -32,6 +32,7 @@ A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberatel
 5. Action panel.
 6. Performance instrumentation from day one.
 7. File search by name.
+8. Snippets, and Settings for the global shortcut, new versions and ignored applications.
 
 Then add KeePass/KDBX secrets.
 

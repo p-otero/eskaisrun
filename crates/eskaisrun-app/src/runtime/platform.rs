@@ -5,9 +5,7 @@ use std::sync::{Arc, atomic::AtomicIsize};
 use eskaisrun_core::{
     BUILTIN_COMMANDS, CommandId, CommandTarget, RootItemKey, RootItemKind, hotkey_slot,
 };
-use eskaisrun_platform::windows::{
-    HotkeyRegistry, LauncherHotkeyBinding, clipboard::ClipboardListener, tray::Tray,
-};
+use eskaisrun_platform::windows::{HotkeyRegistry, clipboard::ClipboardListener, tray::Tray};
 use eskaisrun_providers::{
     applications::LaunchTarget,
     clipboard::{CommandState, StoredCommandHotkey},
@@ -93,7 +91,7 @@ pub(crate) struct PlatformStartup<'a> {
     pub applications: ApplicationsWorker,
     pub ui_events: EventSink,
     pub native_hwnd: Arc<AtomicIsize>,
-    pub launcher_binding: Option<LauncherHotkeyBinding>,
+    pub launcher_hotkey: Option<StoredCommandHotkey>,
     pub command_states: &'a [(CommandId, CommandState)],
     pub application_hotkeys: &'a [LoadedApplicationHotkey],
 }
@@ -120,7 +118,7 @@ impl PlatformRuntime {
             applications,
             ui_events,
             native_hwnd,
-            launcher_binding,
+            launcher_hotkey,
             command_states,
             application_hotkeys,
         } = startup;
@@ -140,13 +138,13 @@ impl PlatformRuntime {
             registered_application_hotkeys: Vec::new(),
         };
 
-        if let Some(binding) = launcher_binding {
+        if let Some(hotkey) = launcher_hotkey {
             // Another launcher may own the shortcut; the tray still opens this one.
-            if let Err(error) = runtime.register_launcher_hotkey(binding) {
-                eprintln!("[startup] {} is not available: {error}", binding.label());
+            if let Err(error) = runtime.set_launcher_hotkey(&hotkey) {
+                eprintln!("[startup] {} is not available: {error}", hotkey.display);
                 runtime.ui_events.status(format!(
-                    "{} is used by another application · open EskaisRun from the tray",
-                    binding.label()
+                    "{} belongs to another application · Ctrl+, chooses another shortcut",
+                    hotkey.display
                 ));
             }
         }
@@ -269,10 +267,17 @@ impl PlatformRuntime {
         }
     }
 
-    fn register_launcher_hotkey(&mut self, binding: LauncherHotkeyBinding) -> Result<(), String> {
+    /// Shortcut that shows and hides the launcher. The previous one stays when this one fails.
+    ///
+    /// # Errors
+    /// Returns an error for invalid shortcuts or registration conflicts.
+    pub(crate) fn set_launcher_hotkey(
+        &mut self,
+        hotkey: &StoredCommandHotkey,
+    ) -> Result<(), String> {
         let hwnd = Arc::clone(&self.native_hwnd);
         let ui_events = self.ui_events.clone();
-        self.hotkeys.register(LAUNCHER_HOTKEY_SLOT, binding.canonical(), move || {
+        self.hotkeys.register(LAUNCHER_HOTKEY_SLOT, &hotkey.canonical, move || {
             ui_events.send(AppEvent::ToggleRoot { previous_foreground: other_foreground(&hwnd) });
         })
     }

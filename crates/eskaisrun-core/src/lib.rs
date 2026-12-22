@@ -4,6 +4,8 @@ use std::fmt;
 
 pub mod clipboard;
 pub mod files;
+pub mod settings;
+pub mod snippets;
 
 /// Identifies the high-level source of a launcher result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +21,8 @@ pub enum ProviderKind {
 pub enum CommandId {
     ClipboardHistory,
     SearchFiles,
+    Settings,
+    Snippets,
 }
 
 impl CommandId {
@@ -27,6 +31,8 @@ impl CommandId {
         match self {
             Self::ClipboardHistory => "clipboard-history",
             Self::SearchFiles => "search-files",
+            Self::Settings => "settings",
+            Self::Snippets => "snippets",
         }
     }
 }
@@ -44,6 +50,8 @@ pub enum LauncherViewId {
     RootSearch,
     ClipboardHistory,
     SearchFiles,
+    Settings,
+    Snippets,
 }
 
 /// Where a dedicated view was opened from.
@@ -201,9 +209,25 @@ pub const SEARCH_FILES_COMMAND: CommandDefinition = CommandDefinition {
     target: CommandTarget::View(LauncherViewId::SearchFiles),
 };
 
+pub const SETTINGS_COMMAND: CommandDefinition = CommandDefinition {
+    id: CommandId::Settings,
+    name: "Settings",
+    category: CommandCategory::Utilities,
+    icon: Some("S"),
+    target: CommandTarget::View(LauncherViewId::Settings),
+};
+
+pub const SNIPPETS_COMMAND: CommandDefinition = CommandDefinition {
+    id: CommandId::Snippets,
+    name: "Snippets",
+    category: CommandCategory::Utilities,
+    icon: Some("T"),
+    target: CommandTarget::View(LauncherViewId::Snippets),
+};
+
 /// Built-in commands currently discoverable from Root Search.
-pub const BUILTIN_COMMANDS: [CommandDefinition; 2] =
-    [CLIPBOARD_HISTORY_COMMAND, SEARCH_FILES_COMMAND];
+pub const BUILTIN_COMMANDS: [CommandDefinition; 4] =
+    [CLIPBOARD_HISTORY_COMMAND, SEARCH_FILES_COMMAND, SETTINGS_COMMAND, SNIPPETS_COMMAND];
 
 /// Current interaction mode inside a launcher view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -247,6 +271,8 @@ pub struct LauncherState {
     root_query: String,
     clipboard_query: String,
     files_query: String,
+    settings_query: String,
+    snippets_query: String,
     mode: LauncherMode,
     selected_result: usize,
     selected_action: usize,
@@ -259,6 +285,8 @@ impl LauncherState {
             LauncherViewId::RootSearch => &self.root_query,
             LauncherViewId::ClipboardHistory => &self.clipboard_query,
             LauncherViewId::SearchFiles => &self.files_query,
+            LauncherViewId::Settings => &self.settings_query,
+            LauncherViewId::Snippets => &self.snippets_query,
         }
     }
 
@@ -267,6 +295,8 @@ impl LauncherState {
             LauncherViewId::RootSearch => &mut self.root_query,
             LauncherViewId::ClipboardHistory => &mut self.clipboard_query,
             LauncherViewId::SearchFiles => &mut self.files_query,
+            LauncherViewId::Settings => &mut self.settings_query,
+            LauncherViewId::Snippets => &mut self.snippets_query,
         }
     }
 
@@ -488,6 +518,8 @@ mod tests {
             [
                 ("clipboard-history", LauncherViewId::ClipboardHistory),
                 ("search-files", LauncherViewId::SearchFiles),
+                ("settings", LauncherViewId::Settings),
+                ("snippets", LauncherViewId::Snippets),
             ]
         );
     }

@@ -8,12 +8,18 @@ use eskaisrun_platform::windows::clipboard::{
     write_clipboard,
 };
 use eskaisrun_providers::{
-    clipboard::{ClipboardEntry, ClipboardStore, CommandState, StoredCommandHotkey, epoch_millis},
+    clipboard::{
+        ClipboardEntry, ClipboardStore, CommandState, Settings, Snippet, StoredCommandHotkey,
+        epoch_millis,
+    },
     clipboard_image::{decode_scaled, dib_to_png, png_size, png_to_dib},
 };
 use rune::Pixels;
 
-use super::{AppEvent, ClipPreview, EventSink, PREVIEW_TEXT_CHARS, text};
+use super::{
+    AppEvent, ClipPreview, EventSink, PREVIEW_TEXT_CHARS, SettingCommand, SnippetCommand, settings,
+    snippets, text,
+};
 
 const SNAPSHOT_LIMIT: usize = 10_000;
 
@@ -32,6 +38,8 @@ pub(crate) enum WorkerCommand {
     SaveCommandHotkey { command: CommandId, hotkey: Option<StoredCommandHotkey> },
     SaveAlias { command: CommandId, alias: Option<String> },
     RecordCommandUse(CommandId),
+    Snippet(SnippetCommand),
+    Setting(SettingCommand),
 }
 
 #[derive(Clone)]
@@ -40,7 +48,7 @@ pub(crate) struct ClipboardWorker {
 }
 
 impl ClipboardWorker {
-    fn send(&self, command: WorkerCommand) {
+    pub(super) fn send(&self, command: WorkerCommand) {
         let _ = self.sender.send(command);
     }
 
@@ -103,17 +111,30 @@ impl ClipboardWorker {
     }
 }
 
-pub(crate) struct ClipboardStartup {
+/// What the clipboard database holds when the program starts.
+pub(crate) struct StoredState {
     pub entries: Vec<ClipboardEntry>,
     pub command_states: Vec<(CommandId, CommandState)>,
-    pub worker: ClipboardWorker,
+    pub snippets: Vec<Snippet>,
+    pub settings: Settings,
 }
 
-pub(crate) fn start_clipboard_worker(ui_events: EventSink) -> Result<ClipboardStartup, String> {
+impl StoredState {
+    fn read(store: &ClipboardStore) -> Result<Self, String> {
+        Ok(Self {
+            entries: store.recent(SNAPSHOT_LIMIT).map_err(text)?,
+            command_states: store.command_states().map_err(text)?,
+            snippets: store.snippets().map_err(text)?,
+            settings: store.settings().map_err(text)?,
+        })
+    }
+}
+
+pub(crate) fn start_clipboard_worker(
+    ui_events: EventSink,
+) -> Result<(StoredState, ClipboardWorker), String> {
     let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<
-        Result<(Vec<ClipboardEntry>, Vec<(CommandId, CommandState)>), String>,
-    >(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
 
     thread::Builder::new()
         .name("eskaisrun-clipboard-store".to_owned())
@@ -126,12 +147,7 @@ pub(crate) fn start_clipboard_worker(ui_events: EventSink) -> Result<ClipboardSt
                 }
             };
 
-            let startup = store
-                .recent(SNAPSHOT_LIMIT)
-                .and_then(|entries| store.command_states().map(|states| (entries, states)))
-                .map_err(|error| error.to_string());
-
-            if ready_tx.send(startup).is_err() {
+            if ready_tx.send(StoredState::read(&store)).is_err() {
                 return;
             }
 
@@ -143,9 +159,8 @@ pub(crate) fn start_clipboard_worker(ui_events: EventSink) -> Result<ClipboardSt
         })
         .map_err(|error| error.to_string())?;
 
-    let (entries, command_states) = ready_rx.recv().map_err(|error| error.to_string())??;
-
-    Ok(ClipboardStartup { entries, command_states, worker: ClipboardWorker { sender: command_tx } })
+    let stored = ready_rx.recv().map_err(|error| error.to_string())??;
+    Ok((stored, ClipboardWorker { sender: command_tx }))
 }
 
 fn run_clipboard_command(
@@ -213,6 +228,8 @@ fn run_clipboard_command(
             store.record_command_use(command, epoch_millis()).map_err(text)?;
             return publish_command_state(store, ui_events, command);
         }
+        WorkerCommand::Snippet(command) => return snippets::run(store, ui_events, command),
+        WorkerCommand::Setting(command) => return settings::run(store, ui_events, command),
     }
 
     let entries = store.recent(SNAPSHOT_LIMIT).map_err(text)?;
@@ -223,6 +240,9 @@ fn run_clipboard_command(
 /// Store a copy. Returns whether the history changed.
 fn ingest(store: &ClipboardStore, capture: ClipboardCapture) -> Result<bool, String> {
     let source = capture.source_app.as_deref();
+    if source.map(|app| store.is_ignored(app)).transpose().map_err(text)? == Some(true) {
+        return Ok(false);
+    }
     let now = epoch_millis();
     let (png, size) = match capture.content {
         ClipboardContent::Text(copied) => {
@@ -312,6 +332,26 @@ mod tests {
         assert_eq!((entries[0].id, &entries[0].label), (id, &label));
         assert_eq!(entries[0].source_app.as_deref(), Some("Notepad"));
         assert_eq!(history(WorkerCommand::Delete(id))?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn copies_from_ignored_applications_leave_no_trace() -> Result<(), String> {
+        let store = ClipboardStore::open_in_memory().map_err(text)?;
+        let (sink, events) = event_channel();
+        let ignore = |ignored| {
+            let app = "notepad".to_owned();
+            WorkerCommand::Setting(SettingCommand::Ignore { app, ignored })
+        };
+        run_clipboard_command(&store, &sink, ignore(true))?;
+        assert!(matches!(events.try_recv(), Ok(AppEvent::IgnoredApps(apps)) if apps.len() == 1));
+        run_clipboard_command(&store, &sink, capture("secret"))?;
+        assert!(events.try_recv().is_err());
+        assert_eq!(store.recent(10).map_err(text)?, Vec::new());
+
+        run_clipboard_command(&store, &sink, ignore(false))?;
+        run_clipboard_command(&store, &sink, capture("public"))?;
+        assert_eq!(store.recent(10).map_err(text)?.len(), 1);
         Ok(())
     }
 

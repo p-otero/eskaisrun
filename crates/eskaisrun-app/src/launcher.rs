@@ -4,6 +4,8 @@ mod actions;
 mod files;
 mod icon_cache;
 mod keys;
+mod settings;
+mod snippets;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -18,9 +20,10 @@ use eskaisrun_core::{
     BUILTIN_COMMANDS, CommandId, CommandTarget, LauncherCommand, LauncherEffect, LauncherMode,
     LauncherState, LauncherViewId, RootConfigAction, RootItemAction, RootItemKey, RootItemKind,
     RootItemTraits, ViewOrigin,
-    clipboard::{ClipAction, ClipFilter, ClipSection, clip_actions},
+    clipboard::{ClipAction, ClipFilter, ClipSection, ClipTraits, clip_actions},
     files::FileAction,
     root_item_actions,
+    snippets::SnippetAction,
 };
 use eskaisrun_providers::{
     applications::{ApplicationEntry, ApplicationPackaging},
@@ -31,14 +34,16 @@ use rune::{AppHandle, Key, KeyEvent, TextEdit, Tx};
 
 use crate::{
     runtime::{
-        AppEvent, ClipPreview, ItemLaunch, LoadedApplicationHotkey, PlatformRuntime, UiRuntime,
-        launch_target, launch_target_as_administrator, reveal_in_explorer,
+        AppEvent, ClipPreview, ItemLaunch, LoadedApplicationHotkey, PlatformRuntime, StoredState,
+        UiRuntime, launch_target, launch_target_as_administrator, reveal_in_explorer,
     },
     text::{Clock, shortcut_from_key},
 };
 
 pub(crate) use files::{FileResults, FileSearch};
 use icon_cache::IconCache;
+pub(crate) use settings::{SettingRow, SettingsState, Update, VERSION};
+pub(crate) use snippets::{SNIPPET_TEXT, SnippetList};
 
 /// Element key of the search field.
 pub(crate) const QUERY: &str = "query";
@@ -62,12 +67,30 @@ pub(crate) enum ClipRow {
 pub(crate) enum Editing {
     Alias(RootItemKey),
     ClipLabel(i64),
+    /// Name of the snippet that a clipboard entry becomes.
+    ClipSnippet(i64),
+    /// Name of a snippet, next to its text. Without an id it is a new one.
+    Snippet(Option<i64>),
+}
+
+/// Whose shortcut is being recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HotkeyOwner {
+    Launcher,
+    Item(RootItemKey),
+}
+
+/// What only happens when it is asked for twice in a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confirming {
+    ClearUnpinned,
+    DeleteSnippet,
+    DiscardDraft,
 }
 
 pub(crate) struct LauncherStartup {
-    pub initial_clipboard: Vec<ClipboardEntry>,
+    pub stored: StoredState,
     pub initial_applications: Vec<ApplicationEntry>,
-    pub command_states: Vec<(CommandId, CommandState)>,
     pub runtime: UiRuntime,
     pub native_hwnd: Arc<AtomicIsize>,
     /// Reads the time; tests stop it, so dates never depend on when they run.
@@ -85,11 +108,13 @@ pub(crate) struct Launcher {
     pub filter: ClipFilter,
     pub root_results: Vec<RootItem>,
     pub files: FileResults,
+    pub snippets: SnippetList,
+    pub settings: SettingsState,
     pub applications_loading: bool,
     pub icons: IconCache,
-    pub recording_hotkey: Option<RootItemKey>,
+    pub recording_hotkey: Option<HotkeyOwner>,
     pub editing: Option<Editing>,
-    pub confirm_clear: bool,
+    pub confirming: Option<Confirming>,
     pub clock: Clock,
     read_clock: fn() -> Clock,
     /// Set once the window exists; headless tests run without either.
@@ -110,7 +135,8 @@ pub(crate) struct Launcher {
 
 impl Launcher {
     pub(crate) fn new(startup: LauncherStartup) -> Self {
-        let command_states = startup.command_states.into_iter().collect();
+        let stored = startup.stored;
+        let command_states = stored.command_states.into_iter().collect();
         let root_items = root_items(&startup.initial_applications, &command_states);
         let notify = startup.search_notify;
         let mut input = TextEdit::new("");
@@ -124,11 +150,13 @@ impl Launcher {
             filter: ClipFilter::All,
             root_results: Vec::new(),
             files: FileResults::default(),
+            snippets: SnippetList::new(stored.snippets),
+            settings: SettingsState::new(stored.settings),
             applications_loading: startup.initial_applications.is_empty(),
             icons: IconCache::new(ICON_CACHE_CAPACITY),
             recording_hotkey: None,
             editing: None,
-            confirm_clear: false,
+            confirming: None,
             clock: (startup.clock)(),
             read_clock: startup.clock,
             window: None,
@@ -137,10 +165,7 @@ impl Launcher {
             requested_preview: None,
             previous_foreground: None,
             native_hwnd: startup.native_hwnd,
-            clipboard_search: ClipboardSearch::new_with_notify(
-                startup.initial_clipboard,
-                Arc::clone(&notify),
-            ),
+            clipboard_search: ClipboardSearch::new_with_notify(stored.entries, Arc::clone(&notify)),
             root_search: RootSearch::new_with_notify(root_items.clone(), notify),
             root_items,
             applications: startup.initial_applications,
@@ -188,6 +213,9 @@ impl Launcher {
                 }
             }
             AppEvent::Files { query, result } => self.on_files(&query, result),
+            AppEvent::Snippets(snippets) => self.on_snippets(snippets),
+            AppEvent::IgnoredApps(apps) => self.on_ignored_apps(apps),
+            AppEvent::UpdateChecked(result) => self.on_update_checked(result),
             AppEvent::ToggleRoot { previous_foreground } => {
                 if self.in_front(previous_foreground) {
                     self.hide();
@@ -202,8 +230,9 @@ impl Launcher {
                 if self.state.active_view() == view && self.in_front(previous_foreground) {
                     self.hide();
                 } else {
-                    self.state.open_view(view, ViewOrigin::DirectHotkey);
-                    self.filter = ClipFilter::All;
+                    if !self.drafting() {
+                        self.open_view(view, ViewOrigin::DirectHotkey);
+                    }
                     self.show(previous_foreground, tx);
                 }
             }
@@ -220,9 +249,23 @@ impl Launcher {
     }
 
     fn activate_root(&mut self, previous_foreground: Option<isize>, tx: &mut Tx) {
-        self.state.reset_for_root_show();
-        self.state.dispatch(LauncherCommand::SetQuery(String::new()), 0, 0);
+        if !self.drafting() {
+            if self.state.active_view() != LauncherViewId::RootSearch {
+                "Ready".clone_into(&mut self.status);
+            }
+            self.state.reset_for_root_show();
+            self.state.dispatch(LauncherCommand::SetQuery(String::new()), 0, 0);
+        }
         self.show(previous_foreground, tx);
+    }
+
+    /// Go to the view of a command, which gives the footer its name.
+    fn open_view(&mut self, view: LauncherViewId, origin: ViewOrigin) {
+        self.state.open_view(view, origin);
+        self.filter = ClipFilter::All;
+        let command =
+            BUILTIN_COMMANDS.iter().find(|command| command.target == CommandTarget::View(view));
+        command.map_or("Ready", |command| command.name).clone_into(&mut self.status);
     }
 
     fn show(&mut self, previous_foreground: Option<isize>, tx: &mut Tx) {
@@ -230,9 +273,12 @@ impl Launcher {
             self.previous_foreground = previous_foreground;
         }
         self.recording_hotkey = None;
-        self.editing = None;
-        self.sync_input();
-        self.refresh();
+        if !self.drafting() {
+            self.editing = None;
+            self.sync_input();
+            self.refresh();
+        }
+        self.check_for_update_when_due();
         if let Some(window) = &self.window {
             // Creates the window again: a hidden launcher has none.
             window.open();
@@ -249,8 +295,10 @@ impl Launcher {
 
     pub(crate) fn hide(&mut self) {
         self.recording_hotkey = None;
-        self.editing = None;
-        self.confirm_clear = false;
+        if !self.drafting() {
+            self.editing = None;
+        }
+        self.confirming = None;
         self.release_preview();
         self.release_files();
         if let Some(window) = &self.window {
@@ -293,6 +341,8 @@ impl Launcher {
             LauncherViewId::RootSearch => self.refresh_root(),
             LauncherViewId::ClipboardHistory => self.refresh_clips(),
             LauncherViewId::SearchFiles => self.refresh_files(),
+            LauncherViewId::Settings => self.refresh_settings(),
+            LauncherViewId::Snippets => self.refresh_snippets(),
         }
     }
 
@@ -419,6 +469,8 @@ impl Launcher {
             LauncherViewId::RootSearch => self.root_results.len(),
             LauncherViewId::ClipboardHistory => self.clips.len(),
             LauncherViewId::SearchFiles => self.files.entries.len(),
+            LauncherViewId::Settings => self.settings.rows.len(),
+            LauncherViewId::Snippets => self.snippets.shown.len(),
         }
     }
 
@@ -468,10 +520,16 @@ impl Launcher {
                 self.selected_root().map_or(0, |item| self.root_actions(item).len())
             }
             LauncherViewId::ClipboardHistory => {
-                self.selected_clip().map_or(0, |entry| clip_actions(entry.pinned).len())
+                self.selected_clip().map_or(0, |entry| clip_actions(clip_traits(entry)).len())
             }
             LauncherViewId::SearchFiles => {
                 self.selected_file().map_or(0, |_| FileAction::ALL.len())
+            }
+            LauncherViewId::Settings => {
+                self.selected_setting().map_or(0, |row| self.setting_actions(row).len())
+            }
+            LauncherViewId::Snippets => {
+                self.selected_snippet().map_or(0, |_| SnippetAction::ALL.len())
             }
         }
     }
@@ -507,7 +565,7 @@ impl Launcher {
         if self.editing.is_some() {
             return;
         }
-        self.confirm_clear = false;
+        self.confirming = None;
         self.dispatch(LauncherCommand::SetQuery(self.input.text.clone()));
         self.refresh();
     }
@@ -535,7 +593,7 @@ impl Launcher {
         match self.state.active_view() {
             LauncherViewId::RootSearch => self.request_icons(),
             LauncherViewId::ClipboardHistory => self.request_preview(),
-            LauncherViewId::SearchFiles => {}
+            LauncherViewId::SearchFiles | LauncherViewId::Settings | LauncherViewId::Snippets => {}
         }
     }
 
@@ -543,7 +601,7 @@ impl Launcher {
         if self.recording_hotkey.is_some() || self.editing.is_some() {
             return;
         }
-        self.confirm_clear = false;
+        self.confirming = None;
         if self.state.mode() == LauncherMode::Actions {
             self.state.close_actions();
         } else {
@@ -586,6 +644,14 @@ fn root_items(
         });
     }
     items
+}
+
+pub(crate) const fn clip_traits(entry: &ClipboardEntry) -> ClipTraits {
+    ClipTraits {
+        pinned: entry.pinned,
+        is_image: entry.image.is_some(),
+        has_source: entry.source_app.is_some(),
+    }
 }
 
 pub(crate) fn command_for_key(key: &RootItemKey) -> Option<CommandId> {

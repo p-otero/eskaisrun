@@ -1,11 +1,13 @@
 //! What the launcher does with the selected item.
 
 use super::{
-    BUILTIN_COMMANDS, ClipAction, ClipFilter, CommandTarget, Editing, FileAction, ItemLaunch,
-    KeyEvent, Launcher, LauncherViewId, Ordering, RootConfigAction, RootItem, RootItemAction,
-    RootItemKey, RootItemKind, TextEdit, Tx, ViewOrigin, clip_actions, command_for_key,
-    launch_target, launch_target_as_administrator, reveal_in_explorer, shortcut_from_key,
+    BUILTIN_COMMANDS, ClipAction, CommandTarget, Confirming, Editing, FileAction, HotkeyOwner,
+    ItemLaunch, KeyEvent, Launcher, LauncherViewId, Ordering, RootConfigAction, RootItem,
+    RootItemAction, RootItemKey, RootItemKind, SnippetAction, TextEdit, Tx, ViewOrigin,
+    clip_actions, clip_traits, command_for_key, launch_target, launch_target_as_administrator,
+    reveal_in_explorer, shortcut_from_key,
 };
+use crate::runtime::SnippetCommand;
 
 impl Launcher {
     pub(super) fn execute(&mut self, index: usize) {
@@ -17,6 +19,8 @@ impl Launcher {
             }
             LauncherViewId::ClipboardHistory => self.run_clip_action(ClipAction::Paste),
             LauncherViewId::SearchFiles => self.open_selected_file(),
+            LauncherViewId::Settings => self.run_setting(0),
+            LauncherViewId::Snippets => self.run_snippet_action(SnippetAction::Paste),
         }
     }
 
@@ -31,16 +35,22 @@ impl Launcher {
                 }
             }
             LauncherViewId::ClipboardHistory => {
-                let Some(pinned) = self.selected_clip().map(|entry| entry.pinned) else {
+                let Some(traits) = self.selected_clip().map(|entry| clip_traits(entry)) else {
                     return;
                 };
-                if let Some(action) = clip_actions(pinned).get(index).copied() {
+                if let Some(action) = clip_actions(traits).get(index).copied() {
                     self.run_clip_action(action);
                 }
             }
             LauncherViewId::SearchFiles => {
                 if let Some(action) = FileAction::ALL.get(index).copied() {
                     self.run_file_action(action);
+                }
+            }
+            LauncherViewId::Settings => self.run_setting(index),
+            LauncherViewId::Snippets => {
+                if let Some(action) = SnippetAction::ALL.get(index).copied() {
+                    self.run_snippet_action(action);
                 }
             }
         }
@@ -57,12 +67,16 @@ impl Launcher {
             return;
         };
         let CommandTarget::View(view) = command.target;
-        self.state.open_view(view, ViewOrigin::RootSearch);
         self.runtime.worker.record_command_use(command.id);
-        self.filter = ClipFilter::All;
+        self.go_to(view);
+    }
+
+    /// Open a view from inside the launcher, so `Escape` comes back to Root Search.
+    pub(super) fn go_to(&mut self, view: LauncherViewId) {
+        self.open_view(view, ViewOrigin::RootSearch);
+        self.release_preview();
         self.sync_input();
         self.refresh();
-        command.name.clone_into(&mut self.status);
     }
 
     pub(super) fn run_root_action(&mut self, item: &RootItem, action: RootItemAction) {
@@ -81,8 +95,7 @@ impl Launcher {
                 }
             }
             RootItemAction::Configure(RootConfigAction::SetHotkey) => {
-                self.recording_hotkey = Some(item.key.clone());
-                "Press the new global shortcut · Esc cancels".clone_into(&mut self.status);
+                self.start_recording(HotkeyOwner::Item(item.key.clone()));
             }
             RootItemAction::Configure(RootConfigAction::ClearHotkey) => {
                 self.clear_hotkey(&item.key);
@@ -127,13 +140,14 @@ impl Launcher {
         let Some(entry) = self.selected_clip().cloned() else {
             return;
         };
-        if action == ClipAction::ClearUnpinned && !self.confirm_clear {
-            self.confirm_clear = true;
+        if action == ClipAction::ClearUnpinned && self.confirming != Some(Confirming::ClearUnpinned)
+        {
+            self.confirming = Some(Confirming::ClearUnpinned);
             "Press Enter again to delete everything that is not pinned"
                 .clone_into(&mut self.status);
             return;
         }
-        self.confirm_clear = false;
+        self.confirming = None;
         self.state.close_actions();
 
         let worker = self.runtime.worker.clone();
@@ -163,16 +177,27 @@ impl Launcher {
                     worker.move_pin(entry.id, action == ClipAction::MovePinUp);
                 }
             }
+            ClipAction::SaveAsSnippet => {
+                if entry.image.is_none() {
+                    self.edit(Editing::ClipSnippet(entry.id), entry.label.as_deref().unwrap_or(""));
+                    "Name of the snippet · Enter saves · Esc cancels".clone_into(&mut self.status);
+                }
+            }
             ClipAction::Delete => {
                 worker.delete(entry.id);
                 "Deleted".clone_into(&mut self.status);
+            }
+            ClipAction::IgnoreSource => {
+                if let Some(app) = &entry.source_app {
+                    self.set_ignored(app, true);
+                }
             }
             ClipAction::ClearUnpinned => worker.clear_unpinned(),
         }
     }
 
     /// Borrow the search field to type an alias or a label.
-    fn edit(&mut self, editing: Editing, value: &str) {
+    pub(super) fn edit(&mut self, editing: Editing, value: &str) {
         self.editing = Some(editing);
         self.input = TextEdit::new(value);
         self.input.focused = true;
@@ -190,7 +215,14 @@ impl Launcher {
                     .map_or_else(|| "Label removed".to_owned(), |label| format!("Label · {label}"));
                 self.runtime.worker.set_label(id, value);
             }
-            None => {}
+            Some(Editing::ClipSnippet(clip)) => match value {
+                Some(name) => {
+                    self.runtime.worker.snippet(SnippetCommand::SaveClip { clip, name });
+                }
+                None => "A snippet needs a name".clone_into(&mut self.status),
+            },
+            // The editor has its own keys, and saves with them.
+            Some(Editing::Snippet(_)) | None => {}
         }
         self.sync_input();
     }
@@ -220,13 +252,25 @@ impl Launcher {
         }
     }
 
-    pub(super) fn record_hotkey(&mut self, key: &RootItemKey, ev: &KeyEvent, tx: &Tx) {
+    pub(super) fn start_recording(&mut self, owner: HotkeyOwner) {
+        self.recording_hotkey = Some(owner);
+        "Press the new global shortcut · Esc cancels".clone_into(&mut self.status);
+    }
+
+    pub(super) fn record_hotkey(&mut self, owner: &HotkeyOwner, ev: &KeyEvent, tx: &Tx) {
         let hotkey = tx
             .physical_key()
             .and_then(|physical| shortcut_from_key(physical, tx.key_base(), ev.mods));
         let Some(hotkey) = hotkey else {
             "Use at least one modifier plus another key".clone_into(&mut self.status);
             return;
+        };
+        let key = match owner {
+            HotkeyOwner::Launcher => {
+                self.set_launcher_hotkey(hotkey);
+                return;
+            }
+            HotkeyOwner::Item(key) => key,
         };
         let launch = match command_for_key(key) {
             Some(command) => Some(ItemLaunch::Command(command)),

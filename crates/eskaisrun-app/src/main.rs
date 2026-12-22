@@ -18,27 +18,50 @@ use std::{
 };
 
 use eskaisrun_platform::windows::{
-    LauncherHotkeyBinding, release_free_heap_memory,
+    release_free_heap_memory,
     single_instance::{InstanceServer, SingleInstance},
     startup::STARTUP_ARGUMENT,
     style_launcher_window,
 };
+use eskaisrun_providers::clipboard::StoredCommandHotkey;
 use launcher::{Launcher, LauncherStartup};
 use rune::{
     App, AppHandle, AppSpec, CloseResponse, CpuFirst, WindowOptions,
     raw_window_handle::RawWindowHandle,
 };
 use runtime::{
-    EventSink, PlatformRuntime, PlatformStartup, UiRuntime, start_applications_worker,
-    start_clipboard_worker, start_files_worker,
+    EventSink, PlatformRuntime, PlatformStartup, UiRuntime, UpdateChecker,
+    start_applications_worker, start_clipboard_worker, start_files_worker,
 };
 
-fn requested_hotkey_binding() -> Option<LauncherHotkeyBinding> {
-    let mode = std::env::var("ESKAISRUN_HOTKEY_MODE").unwrap_or_default();
-    match mode.to_ascii_lowercase().as_str() {
-        "disabled" => None,
-        "test" => Some(LauncherHotkeyBinding::AltF12),
-        _ => Some(LauncherHotkeyBinding::AltSpace),
+/// How an automated run asks for a launcher that does not disturb the computer it runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Normal,
+    /// The launcher registers another shortcut than the one the user has.
+    TestShortcut,
+    NoShortcut,
+}
+
+impl RunMode {
+    fn requested() -> Self {
+        let mode = std::env::var("ESKAISRUN_HOTKEY_MODE").unwrap_or_default();
+        match mode.to_ascii_lowercase().as_str() {
+            "disabled" => Self::NoShortcut,
+            "test" => Self::TestShortcut,
+            _ => Self::Normal,
+        }
+    }
+
+    fn launcher_hotkey(self, stored: &StoredCommandHotkey) -> Option<StoredCommandHotkey> {
+        match self {
+            Self::Normal => Some(stored.clone()),
+            Self::TestShortcut => Some(StoredCommandHotkey {
+                canonical: "alt+F12".to_owned(),
+                display: "Alt+F12".to_owned(),
+            }),
+            Self::NoShortcut => None,
+        }
     }
 }
 
@@ -72,29 +95,37 @@ fn start_launcher(
     ui_events: &EventSink,
     native_hwnd: &Arc<AtomicIsize>,
 ) -> Result<Launcher, String> {
-    let clipboard = start_clipboard_worker(ui_events.clone())
+    let mode = RunMode::requested();
+    let (mut stored, clipboard) = start_clipboard_worker(ui_events.clone())
         .map_err(|error| format!("failed to initialize Clipboard History: {error}"))?;
     let applications = start_applications_worker(ui_events.clone())
         .map_err(|error| format!("failed to initialize the application index: {error}"))?;
     let files = start_files_worker(ui_events.clone())
         .map_err(|error| format!("failed to initialize file search: {error}"))?;
     let platform = PlatformRuntime::start(PlatformStartup {
-        worker: clipboard.worker.clone(),
+        worker: clipboard.clone(),
         applications: applications.worker.clone(),
         ui_events: ui_events.clone(),
         native_hwnd: Arc::clone(native_hwnd),
-        launcher_binding: requested_hotkey_binding(),
-        command_states: &clipboard.command_states,
+        launcher_hotkey: mode.launcher_hotkey(&stored.settings.launcher_hotkey),
+        command_states: &stored.command_states,
         application_hotkeys: &applications.hotkeys,
     })
     .map_err(|error| format!("failed to initialize Windows runtime: {error}"))?;
 
+    // An answer from the internet would change what automated runs see.
+    stored.settings.check_updates &= mode == RunMode::Normal;
+
     let search_window = window.clone();
     let mut launcher = Launcher::new(LauncherStartup {
-        initial_clipboard: clipboard.entries,
+        stored,
         initial_applications: applications.entries,
-        command_states: clipboard.command_states,
-        runtime: UiRuntime { worker: clipboard.worker, applications: applications.worker, files },
+        runtime: UiRuntime {
+            worker: clipboard,
+            applications: applications.worker,
+            files,
+            updates: UpdateChecker::new(ui_events.clone()),
+        },
         native_hwnd: Arc::clone(native_hwnd),
         clock: text::Clock::system,
         search_notify: Arc::new(move || {
@@ -154,13 +185,17 @@ fn main() {
     let app = if start_hidden { app.windowless() } else { app };
     let window = app.handle();
     let _ = window_slot.set(window.clone());
-    let launcher = match start_launcher(&window, &ui_events, &native_hwnd) {
+    let mut launcher = match start_launcher(&window, &ui_events, &native_hwnd) {
         Ok(launcher) => launcher,
         Err(error) => {
             eprintln!("[startup] {error}");
             return;
         }
     };
+
+    if !start_hidden {
+        launcher.check_for_update_when_due();
+    }
 
     app.init(move || launcher)
         .on_window(move |window| {

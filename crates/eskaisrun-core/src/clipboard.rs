@@ -128,7 +128,9 @@ pub enum ClipAction {
     SetLabel,
     MovePinUp,
     MovePinDown,
+    SaveAsSnippet,
     Delete,
+    IgnoreSource,
     ClearUnpinned,
 }
 
@@ -143,7 +145,9 @@ impl ClipAction {
             Self::SetLabel => "Set Label",
             Self::MovePinUp => "Move Pin Up",
             Self::MovePinDown => "Move Pin Down",
+            Self::SaveAsSnippet => "Save as Snippet",
             Self::Delete => "Delete",
+            Self::IgnoreSource => "Stop Recording This Application",
             Self::ClearUnpinned => "Delete All Unpinned",
         }
     }
@@ -158,21 +162,37 @@ impl ClipAction {
             Self::MovePinUp => "Ctrl+Shift+Up",
             Self::MovePinDown => "Ctrl+Shift+Down",
             Self::Delete => "Ctrl+D",
-            Self::ClearUnpinned => "",
+            Self::SaveAsSnippet => "Ctrl+S",
+            Self::IgnoreSource | Self::ClearUnpinned => "",
         }
     }
 }
 
+/// What decides the actions of a clipboard entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClipTraits {
+    pub pinned: bool,
+    pub is_image: bool,
+    /// Whether it is known which application it was copied from.
+    pub has_source: bool,
+}
+
 /// Action panel entries for a selected clipboard entry.
 #[must_use]
-pub fn clip_actions(pinned: bool) -> Vec<ClipAction> {
+pub fn clip_actions(traits: ClipTraits) -> Vec<ClipAction> {
     let mut actions =
         vec![ClipAction::Paste, ClipAction::Copy, ClipAction::TogglePin, ClipAction::SetLabel];
-    if pinned {
+    if traits.pinned {
         actions.push(ClipAction::MovePinUp);
         actions.push(ClipAction::MovePinDown);
     }
+    if !traits.is_image {
+        actions.push(ClipAction::SaveAsSnippet);
+    }
     actions.push(ClipAction::Delete);
+    if traits.has_source {
+        actions.push(ClipAction::IgnoreSource);
+    }
     actions.push(ClipAction::ClearUnpinned);
     actions
 }
@@ -303,8 +323,21 @@ mod tests {
 
     #[test]
     fn only_pinned_entries_can_be_reordered() {
-        assert!(!clip_actions(false).contains(&ClipAction::MovePinUp));
-        assert!(clip_actions(true).contains(&ClipAction::MovePinUp));
-        assert_eq!(clip_actions(true)[0], ClipAction::Paste);
+        let pinned = clip_actions(ClipTraits { pinned: true, ..ClipTraits::default() });
+        assert!(!clip_actions(ClipTraits::default()).contains(&ClipAction::MovePinUp));
+        assert!(pinned.contains(&ClipAction::MovePinUp));
+        assert_eq!(pinned[0], ClipAction::Paste);
+    }
+
+    #[test]
+    fn an_entry_only_offers_what_it_can_do() {
+        let image =
+            clip_actions(ClipTraits { is_image: true, has_source: true, ..ClipTraits::default() });
+        assert!(!image.contains(&ClipAction::SaveAsSnippet));
+        assert!(image.contains(&ClipAction::IgnoreSource));
+
+        let text = clip_actions(ClipTraits::default());
+        assert!(text.contains(&ClipAction::SaveAsSnippet));
+        assert!(!text.contains(&ClipAction::IgnoreSource));
     }
 }

@@ -4,6 +4,9 @@ mod applications;
 mod clipboard;
 mod files;
 mod platform;
+mod settings;
+mod snippets;
+mod updates;
 
 #[cfg(test)]
 use std::sync::mpsc;
@@ -23,7 +26,7 @@ use eskaisrun_platform::windows::{
 };
 use eskaisrun_providers::{
     applications::{ApplicationEntry, LaunchTarget},
-    clipboard::{ClipboardEntry, CommandState},
+    clipboard::{ClipboardEntry, CommandState, Snippet},
     files::FileEntry,
 };
 use rune::Pixels;
@@ -33,11 +36,14 @@ pub(crate) use applications::ApplicationCommand;
 pub(crate) use applications::{ApplicationsWorker, start_applications_worker};
 #[cfg(test)]
 pub(crate) use clipboard::WorkerCommand;
-pub(crate) use clipboard::{ClipboardWorker, start_clipboard_worker};
+pub(crate) use clipboard::{ClipboardWorker, StoredState, start_clipboard_worker};
 #[cfg(test)]
 pub(crate) use files::FileCommand;
 pub(crate) use files::{FilesWorker, start_files_worker};
 pub(crate) use platform::{ItemLaunch, LoadedApplicationHotkey, PlatformRuntime, PlatformStartup};
+pub(crate) use settings::SettingCommand;
+pub(crate) use snippets::SnippetCommand;
+pub(crate) use updates::{UpdateChecker, open_download_page};
 
 /// Longest text shown in the preview pane; the rest is still pasted and copied.
 pub(crate) const PREVIEW_TEXT_CHARS: usize = 20_000;
@@ -46,14 +52,39 @@ pub(crate) const PREVIEW_TEXT_CHARS: usize = 20_000;
 pub(crate) enum AppEvent {
     ClipboardSnapshot(Vec<ClipboardEntry>),
     ApplicationSnapshot(Vec<ApplicationEntry>),
-    ApplicationIcon { item_id: String, image: Pixels },
-    IconsResolved { item_ids: Vec<String> },
-    CommandState { command: CommandId, state: CommandState },
-    ClipboardPreview { id: i64, preview: ClipPreview },
-    Files { query: String, result: Result<Vec<FileEntry>, String> },
-    ToggleRoot { previous_foreground: Option<isize> },
-    ActivateRoot { previous_foreground: Option<isize> },
-    ActivateView { view: LauncherViewId, previous_foreground: Option<isize> },
+    ApplicationIcon {
+        item_id: String,
+        image: Pixels,
+    },
+    IconsResolved {
+        item_ids: Vec<String>,
+    },
+    CommandState {
+        command: CommandId,
+        state: CommandState,
+    },
+    ClipboardPreview {
+        id: i64,
+        preview: ClipPreview,
+    },
+    Files {
+        query: String,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    Snippets(Vec<Snippet>),
+    IgnoredApps(Vec<String>),
+    /// The latest published version.
+    UpdateChecked(Result<String, String>),
+    ToggleRoot {
+        previous_foreground: Option<isize>,
+    },
+    ActivateRoot {
+        previous_foreground: Option<isize>,
+    },
+    ActivateView {
+        view: LauncherViewId,
+        previous_foreground: Option<isize>,
+    },
     Hide,
     Quit,
     Status(String),
@@ -93,6 +124,9 @@ impl std::fmt::Debug for AppEvent {
             Self::Files { result, .. } => {
                 f.debug_tuple("Files").field(&result.as_ref().map(Vec::len)).finish()
             }
+            Self::Snippets(snippets) => f.debug_tuple("Snippets").field(&snippets.len()).finish(),
+            Self::IgnoredApps(apps) => f.debug_tuple("IgnoredApps").field(&apps.len()).finish(),
+            Self::UpdateChecked(result) => f.debug_tuple("UpdateChecked").field(result).finish(),
             Self::ToggleRoot { previous_foreground } => f
                 .debug_struct("ToggleRoot")
                 .field("previous_foreground", previous_foreground)
@@ -194,6 +228,7 @@ pub(crate) struct UiRuntime {
     pub worker: ClipboardWorker,
     pub applications: ApplicationsWorker,
     pub files: FilesWorker,
+    pub updates: UpdateChecker,
 }
 
 #[cfg(test)]
@@ -203,12 +238,16 @@ impl UiRuntime {
         let (clipboard_sender, clipboard) = mpsc::channel();
         let (application_sender, applications) = mpsc::channel();
         let (file_sender, files) = mpsc::channel();
+        let (check_sender, update_checks) = mpsc::channel();
         let runtime = Self {
             worker: ClipboardWorker { sender: clipboard_sender },
             applications: ApplicationsWorker { sender: application_sender },
             files: FilesWorker { sender: file_sender },
+            updates: UpdateChecker(Arc::new(move || {
+                let _ = check_sender.send(());
+            })),
         };
-        (runtime, RecordedCommands { clipboard, applications, files })
+        (runtime, RecordedCommands { clipboard, applications, files, update_checks })
     }
 }
 
@@ -217,6 +256,7 @@ pub(crate) struct RecordedCommands {
     pub clipboard: mpsc::Receiver<WorkerCommand>,
     pub applications: mpsc::Receiver<ApplicationCommand>,
     pub files: mpsc::Receiver<FileCommand>,
+    pub update_checks: mpsc::Receiver<()>,
 }
 
 #[cfg(test)]

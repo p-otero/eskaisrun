@@ -1,4 +1,6 @@
 mod search;
+mod settings;
+mod snippets;
 
 use std::{
     error::Error,
@@ -12,6 +14,8 @@ use eskaisrun_core::{BUILTIN_COMMANDS, CommandId, clipboard::ClipKind};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 pub use search::ClipboardSearch;
+pub use settings::Settings;
+pub use snippets::{Snippet, search_snippets};
 
 pub const DEFAULT_MAX_UNPINNED: usize = 500;
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -611,6 +615,8 @@ impl ClipboardStore {
                last_used_at INTEGER NOT NULL DEFAULT 0
              );",
         )?;
+        settings::initialize(&self.connection)?;
+        snippets::initialize(&self.connection)?;
         self.migrate_command_config()?;
         self.migrate_clipboard_entries()?;
         Ok(())

@@ -12,7 +12,10 @@ if (-not (Test-Path $ExePath)) {
 }
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-Get-Process eskaisrun -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# Only one instance can run, and one that is already open belongs to whoever uses this computer.
+if (Get-Process eskaisrun -ErrorAction SilentlyContinue) {
+    throw "EskaisRun is already running. Quit it from the tray and try again."
+}
 
 $stderrPath = Join-Path $OutputDir "app-stderr.log"
 $stdoutPath = Join-Path $OutputDir "app-stdout.log"
@@ -128,6 +131,34 @@ try {
     Send-EskaisRunText -Text "report"
     Save-Scenario "11" "search-files-query"
 
+    # Settings opens from any view, and gives the launcher another shortcut.
+    Send-EskaisRunChord -VirtualKey 0xBC -Modifiers @(0x11) # Ctrl+,
+    Wait-EskaisRunRedraw -Handle $handle -After "opening Settings"
+    Send-EskaisRunKey -VirtualKey 0x0D # Enter: record the shortcut of the launcher
+    Wait-EskaisRunRedraw -Handle $handle -After "starting to record the shortcut"
+    Send-EskaisRunChord -VirtualKey 0x4C -Modifiers @(0x11, 0x12) # Ctrl+Alt+L
+    Save-Scenario "12" "settings"
+
+    # A snippet is written, saved and listed.
+    Send-EskaisRunKey -VirtualKey 0x1B # Escape: return to Root Search
+    Wait-EskaisRunRedraw -Handle $handle -After "returning to Root Search"
+    Send-EskaisRunKey -VirtualKey 0x1B # Escape: clear the query it kept
+    Wait-EskaisRunRedraw -Handle $handle -After "clearing the query"
+    Send-EskaisRunText -Text "snippets"
+    Wait-EskaisRunRedraw -Handle $handle -After "searching for the command"
+    Send-EskaisRunKey -VirtualKey 0x0D # Enter
+    Wait-EskaisRunRedraw -Handle $handle -After "opening Snippets"
+    Send-EskaisRunChord -VirtualKey 0x4E -Modifiers @(0x11) # Ctrl+N
+    Wait-EskaisRunRedraw -Handle $handle -After "opening the snippet editor"
+    Send-EskaisRunText -Text "signature"
+    Send-EskaisRunKey -VirtualKey 0x09 # Tab: go to the text
+    Send-EskaisRunText -Text "best regards"
+    Send-EskaisRunKey -VirtualKey 0x0D # Enter: new line
+    Send-EskaisRunText -Text "ana"
+    Save-Scenario "13" "snippet-editor"
+    Send-EskaisRunChord -VirtualKey 0x0D -Modifiers @(0x11) # Ctrl+Enter
+    Save-Scenario "14" "snippets"
+
     # The recorded shortcut opens Clipboard History while another application has the focus.
     Hide-EskaisRunWindow -Handle $handle
     Wait-EskaisRunHidden -Process $process
@@ -136,13 +167,19 @@ try {
     Send-EskaisRunChord -VirtualKey 0x53 -Modifiers @(0x11, 0x12) # Ctrl+Alt+S
     $handle = Wait-EskaisRunWindow -Process $process
     Wait-EskaisRunFocus -Handle $handle
-    Save-Scenario "12" "global-shortcut"
+    Save-Scenario "15" "global-shortcut"
 
     # Behind another window, the shortcut brings the launcher back. In front, it closes it.
     Set-EskaisRunForeground -Handle $other.Handle
     Send-EskaisRunChord -VirtualKey 0x53 -Modifiers @(0x11, 0x12) # Ctrl+Alt+S
     Wait-EskaisRunFocus -Handle (Wait-EskaisRunWindow -Process $process)
     Send-EskaisRunChord -VirtualKey 0x53 -Modifiers @(0x11, 0x12) # Ctrl+Alt+S
+    Wait-EskaisRunHidden -Process $process
+
+    # The shortcut chosen in Settings opens and closes the launcher.
+    Send-EskaisRunChord -VirtualKey 0x4C -Modifiers @(0x11, 0x12) # Ctrl+Alt+L
+    Wait-EskaisRunFocus -Handle (Wait-EskaisRunWindow -Process $process)
+    Send-EskaisRunChord -VirtualKey 0x4C -Modifiers @(0x11, 0x12) # Ctrl+Alt+L
     Wait-EskaisRunHidden -Process $process
 
     [pscustomobject]@{

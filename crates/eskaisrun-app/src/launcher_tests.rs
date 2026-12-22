@@ -1,11 +1,17 @@
 use eskaisrun_core::clipboard::ClipKind;
-use eskaisrun_providers::{clipboard::ClipboardImage, files::FileEntry};
+use eskaisrun_providers::{
+    clipboard::{ClipboardImage, Settings, Snippet, StoredCommandHotkey},
+    files::FileEntry,
+};
 use rune::{App, Env, Mods, Pixels, Runtime};
 
 use super::*;
 use crate::{
     app_spec,
-    runtime::{ApplicationCommand, FileCommand, RecordedCommands, WorkerCommand},
+    runtime::{
+        ApplicationCommand, FileCommand, RecordedCommands, SettingCommand, SnippetCommand,
+        WorkerCommand,
+    },
     view::WINDOW_SIZE,
 };
 
@@ -21,11 +27,19 @@ struct Harness {
 
 impl Harness {
     fn new(clips: Vec<ClipboardEntry>) -> Self {
+        Self::with(StoredState {
+            entries: clips,
+            command_states: Vec::new(),
+            snippets: Vec::new(),
+            settings: Settings::default(),
+        })
+    }
+
+    fn with(stored: StoredState) -> Self {
         let (runtime, commands) = UiRuntime::recording();
         let launcher = Launcher::new(LauncherStartup {
-            initial_clipboard: clips,
+            stored,
             initial_applications: vec![application("editor", "Code Editor")],
-            command_states: Vec::new(),
             runtime,
             native_hwnd: Arc::new(AtomicIsize::new(0)),
             clock: || Clock { now: NOW, offset: 0 },
@@ -302,7 +316,7 @@ fn deleting_everything_unpinned_needs_a_second_enter() {
     // The panel wraps around, and this action is its last one.
     harness.press(Key::Up);
     harness.press(Key::Enter);
-    assert!(harness.ui.state.confirm_clear);
+    assert_eq!(harness.ui.state.confirming, Some(Confirming::ClearUnpinned));
     assert!(harness.sent().is_empty());
 
     harness.press(Key::Enter);
@@ -478,4 +492,253 @@ fn a_broken_index_says_so() {
 
     assert_eq!(harness.ui.state.files.entries, Vec::new());
     assert_eq!(harness.ui.state.files.search, FileSearch::Failed("off".to_owned()));
+}
+
+#[test]
+fn the_footer_names_the_view_that_is_open() {
+    let mut harness = Harness::files(&["a.txt"]);
+    assert_eq!(harness.ui.state.status, "Search Files");
+    harness.event(AppEvent::ActivateView {
+        view: LauncherViewId::ClipboardHistory,
+        previous_foreground: Some(7),
+    });
+    assert_eq!(harness.ui.state.status, "Clipboard History");
+    harness.event(AppEvent::ActivateRoot { previous_foreground: Some(7) });
+    assert_eq!(harness.ui.state.status, "Ready");
+
+    // A warning from the start stays until it has been seen.
+    harness.event(AppEvent::Status("Alt+Space belongs to another application".to_owned()));
+    harness.event(AppEvent::ActivateRoot { previous_foreground: Some(7) });
+    assert!(harness.ui.state.status.starts_with("Alt+Space"));
+}
+
+fn snippet(id: i64, name: &str, text: &str) -> Snippet {
+    Snippet { id, name: name.to_owned(), text: text.to_owned(), use_count: 0 }
+}
+
+impl Harness {
+    fn snippets(snippets: Vec<Snippet>) -> Self {
+        let mut harness = Self::with(StoredState {
+            entries: Vec::new(),
+            command_states: Vec::new(),
+            snippets,
+            settings: Settings::default(),
+        });
+        harness.event(AppEvent::ActivateView {
+            view: LauncherViewId::Snippets,
+            previous_foreground: Some(7),
+        });
+        harness
+    }
+
+    fn settings(settings: Settings) -> Self {
+        let mut harness = Self::with(StoredState {
+            entries: Vec::new(),
+            command_states: Vec::new(),
+            snippets: Vec::new(),
+            settings,
+        });
+        harness.ctrl(',');
+        harness
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.press(Key::Text(text.to_owned()));
+    }
+
+    fn snippet_commands(&self) -> Vec<SnippetCommand> {
+        let snippet = |command| {
+            let WorkerCommand::Snippet(command) = command else {
+                panic!("expected a snippet command, got {command:?}");
+            };
+            command
+        };
+        self.sent().into_iter().map(snippet).collect()
+    }
+
+    fn setting_commands(&self) -> Vec<SettingCommand> {
+        let setting = |command| {
+            let WorkerCommand::Setting(command) = command else {
+                panic!("expected a setting command, got {command:?}");
+            };
+            command
+        };
+        self.sent().into_iter().map(setting).collect()
+    }
+}
+
+#[test]
+fn a_snippet_is_found_and_pasted() {
+    let mut harness =
+        Harness::snippets(vec![snippet(1, "Address", "Main St"), snippet(2, "Signature", "Bye")]);
+    assert!(harness.drawn("snippet-1") && harness.drawn("snippet-preview-1"));
+    harness.type_query("sig");
+    assert!(!harness.drawn("snippet-1"));
+    harness.press(Key::Enter);
+
+    assert_eq!(
+        harness.snippet_commands(),
+        [SnippetCommand::Paste { id: 2, launcher: 0, target: 7 }]
+    );
+}
+
+#[test]
+fn a_new_snippet_is_written_with_the_keyboard() {
+    let mut harness = Harness::snippets(Vec::new());
+    harness.ctrl('n');
+    assert!(harness.drawn(SNIPPET_TEXT));
+    harness.type_text("Bye");
+    harness.press(Key::Enter);
+    assert!(harness.ui.state.snippets.draft.focused);
+    harness.type_text("Best,");
+    harness.press(Key::Enter);
+    harness.type_text("Ana");
+    harness.press_with(Key::Enter, Mods { cmd: true, ..Mods::default() });
+
+    assert_eq!(
+        harness.snippet_commands(),
+        [SnippetCommand::Save { id: None, name: "Bye".to_owned(), text: "Best,\nAna".to_owned() }]
+    );
+    assert!(!harness.drawn(SNIPPET_TEXT));
+    // The search field works again.
+    harness.type_text("x");
+    assert_eq!(harness.ui.state.state.query(), "x");
+}
+
+#[test]
+fn a_snippet_without_a_name_takes_it_from_its_text() {
+    let mut harness = Harness::snippets(Vec::new());
+    harness.ctrl('n');
+    harness.ctrl('s');
+    assert_eq!(harness.snippet_commands(), Vec::new());
+    assert!(harness.ui.state.drafting());
+
+    harness.type_text("\u{e1}".repeat(60).as_str());
+    harness.ctrl('s');
+    assert!(matches!(
+        &harness.snippet_commands()[..],
+        [SnippetCommand::Save { id: None, name, .. }] if name.chars().count() == 40
+    ));
+}
+
+#[test]
+fn a_draft_survives_hiding_and_is_only_discarded_on_purpose() {
+    let mut harness = Harness::snippets(vec![snippet(1, "Bye", "Best")]);
+    harness.ctrl('e');
+    harness.press(Key::Tab);
+    harness.type_text("!");
+    harness.event(AppEvent::Hide);
+    harness.event(AppEvent::ActivateRoot { previous_foreground: Some(7) });
+    assert!(harness.drawn(SNIPPET_TEXT));
+    let draft = harness.ui.state.snippets.draft.text.clone();
+    assert!(draft.contains('!') && draft.contains("Best"), "{draft}");
+
+    harness.press(Key::Escape);
+    assert!(harness.ui.state.drafting());
+    harness.press(Key::Escape);
+    assert!(!harness.ui.state.drafting());
+    assert_eq!(harness.snippet_commands(), Vec::new());
+
+    // Without changes there is nothing to ask about.
+    harness.ctrl('e');
+    harness.press(Key::Escape);
+    assert!(!harness.ui.state.drafting());
+}
+
+#[test]
+fn deleting_a_snippet_needs_a_second_press() {
+    let mut harness = Harness::snippets(vec![snippet(1, "a", "a"), snippet(2, "b", "b")]);
+    harness.ctrl('d');
+    harness.press(Key::Down);
+    harness.ctrl('d');
+    assert_eq!(harness.snippet_commands(), Vec::new());
+    harness.ctrl('d');
+    assert_eq!(harness.snippet_commands(), [SnippetCommand::Delete(2)]);
+}
+
+#[test]
+fn a_clip_becomes_a_snippet() {
+    let mut harness = Harness::clipboard(vec![clip(1, "one")]);
+    harness.ctrl('s');
+    harness.press(Key::Enter);
+    assert!(harness.sent().is_empty());
+    harness.ctrl('s');
+    harness.type_text("First");
+    harness.press(Key::Enter);
+    assert_eq!(
+        harness.snippet_commands(),
+        [SnippetCommand::SaveClip { clip: 1, name: "First".to_owned() }]
+    );
+}
+
+#[test]
+fn an_application_is_ignored_from_its_clip_and_recorded_again_from_settings() {
+    let mut entry = clip(1, "secret");
+    entry.source_app = Some("KeePass".to_owned());
+    let mut harness = Harness::clipboard(vec![entry]);
+    harness.press(Key::Tab);
+    harness.press(Key::Up);
+    harness.press(Key::Up);
+    harness.press(Key::Enter);
+    let ignore = |ignored| SettingCommand::Ignore { app: "KeePass".to_owned(), ignored };
+    assert_eq!(harness.setting_commands(), [ignore(true)]);
+
+    harness.event(AppEvent::IgnoredApps(vec!["KeePass".to_owned()]));
+    harness.ctrl(',');
+    assert!(harness.drawn("ignored-KeePass"));
+    harness.press(Key::Up);
+    harness.press(Key::Enter);
+    assert_eq!(harness.setting_commands(), [ignore(false)]);
+    harness.event(AppEvent::IgnoredApps(Vec::new()));
+    assert!(!harness.drawn("ignored-KeePass"));
+}
+
+#[test]
+fn the_shortcut_offers_its_default_only_when_it_is_another() {
+    let mut harness = Harness::settings(Settings::default());
+    assert_eq!(harness.ui.state.setting_actions(&SettingRow::Shortcut).len(), 1);
+    harness.press(Key::Enter);
+    assert_eq!(harness.ui.state.recording_hotkey, Some(HotkeyOwner::Launcher));
+    harness.press(Key::Escape);
+    assert_eq!(harness.ui.state.recording_hotkey, None);
+
+    let launcher_hotkey =
+        StoredCommandHotkey { canonical: "alt+KeyQ".to_owned(), display: "Alt+Q".to_owned() };
+    let harness = Harness::settings(Settings { launcher_hotkey, ..Settings::default() });
+    assert_eq!(harness.ui.state.setting_actions(&SettingRow::Shortcut).len(), 2);
+}
+
+#[test]
+fn new_versions_are_looked_for_once_a_day() {
+    let checks = |harness: &Harness| harness.commands.update_checks.try_iter().count();
+    let show = AppEvent::ActivateRoot { previous_foreground: Some(7) };
+    let mut harness = Harness::new(Vec::new());
+    harness.event(show.clone());
+    harness.event(show.clone());
+    assert_eq!(checks(&harness), 1);
+
+    harness.event(AppEvent::UpdateChecked(Ok(VERSION.to_owned())));
+    harness.event(show.clone());
+    assert_eq!((checks(&harness), &harness.ui.state.settings.update), (0, &Update::Latest));
+    assert!(!harness.drawn("update-notice"));
+
+    // The user can ask at any time.
+    harness.ctrl(',');
+    harness.press(Key::Down);
+    harness.press(Key::Down);
+    harness.press(Key::Enter);
+    assert_eq!(checks(&harness), 1);
+    harness.event(AppEvent::UpdateChecked(Ok("999.0.0".to_owned())));
+    harness.event(show);
+    assert!(harness.drawn("update-notice"));
+}
+
+#[test]
+fn nobody_is_asked_for_versions_once_it_is_turned_off() {
+    let mut harness = Harness::settings(Settings::default());
+    harness.press(Key::Down);
+    harness.press(Key::Enter);
+    assert_eq!(harness.setting_commands(), [SettingCommand::CheckUpdates(false)]);
+    harness.event(AppEvent::ActivateRoot { previous_foreground: Some(7) });
+    assert_eq!(harness.commands.update_checks.try_iter().count(), 0);
 }

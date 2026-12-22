@@ -7,6 +7,7 @@ pub mod files;
 pub mod single_instance;
 pub mod startup;
 pub mod tray;
+pub mod web;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -27,30 +28,6 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::GetForegroundWindow,
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LauncherHotkeyBinding {
-    AltSpace,
-    AltF12,
-}
-
-impl LauncherHotkeyBinding {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AltSpace => "Alt+Space",
-            Self::AltF12 => "Alt+F12",
-        }
-    }
-
-    #[must_use]
-    pub const fn canonical(self) -> &'static str {
-        match self {
-            Self::AltSpace => "alt+Space",
-            Self::AltF12 => "alt+F12",
-        }
-    }
-}
 
 type HotkeyHandler = Arc<dyn Fn() + Send + Sync + 'static>;
 
@@ -260,9 +237,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launcher_hotkeys_have_stable_canonical_forms() {
-        assert_eq!(LauncherHotkeyBinding::AltSpace.canonical(), "alt+Space");
-        assert_eq!(LauncherHotkeyBinding::AltF12.canonical(), "alt+F12");
+    fn the_shortcuts_of_the_launcher_are_valid() {
+        for canonical in ["alt+Space", "alt+F12"] {
+            assert!(canonical.parse::<HotKey>().is_ok(), "{canonical}");
+        }
     }
 
     #[test]

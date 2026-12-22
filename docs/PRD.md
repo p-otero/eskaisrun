@@ -42,7 +42,7 @@ or a secondary action with:
 
 ### P0 — MVP
 
-- Global launcher hotkey (`Alt+Space` by default).
+- Global launcher hotkey (`Alt+Space` by default, changed in Settings).
 - Application indexing and launching.
 - Text clipboard history.
 - Search across apps and clipboard with Nucleo.
@@ -50,6 +50,9 @@ or a secondary action with:
 - Keyboard-first navigation.
 - Contextual action panel.
 - Pin/unpin clipboard entries.
+- Applications left out of the clipboard history, chosen from something copied from them.
+- Snippets: named texts kept until they are deleted, written by hand or saved from the clipboard.
+- Notice of new versions: one request a day to the releases page on GitHub, which sends nothing about the user and can be turned off. It never downloads or installs anything by itself.
 - Local SQLite persistence.
 - Settings for hotkey, history limit and retention.
 - Performance metrics / benchmark harness.
@@ -110,6 +113,8 @@ Opening the launcher should:
 | `Ctrl+T` | Copy TOTP where applicable |
 | `Ctrl+P` | Pin/unpin where applicable |
 | `Ctrl+,` | Settings |
+| `Ctrl+S` | Save the clipboard entry as a snippet |
+| `Ctrl+N` / `Ctrl+E` | New / edit snippet |
 
 The implementation should model these as commands, not scattered key-condition logic.
 
