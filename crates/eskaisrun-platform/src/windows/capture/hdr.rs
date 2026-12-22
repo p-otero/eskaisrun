@@ -1,7 +1,8 @@
 //! Copies HDR screens with Direct3D, in a process of its own.
 //!
 //! Direct3D and the graphics driver would stay in the memory of the launcher, some 30 MB, long
-//! after the capture. The process that loads them ends with its answer.
+//! after the capture. The process that loads them copies the screens, says so, waits to know which
+//! part was selected, answers with it and ends. It also ends when nobody asks.
 
 use std::{
     ffi::{CStr, c_void},
@@ -9,7 +10,7 @@ use std::{
     os::windows::process::CommandExt,
     process::{Command, Stdio},
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
     time::Duration,
 };
@@ -52,74 +53,84 @@ use windows_sys::Win32::{
 use super::{
     super::{last_os_error, wide},
     canvas::Rect,
-    highlights::{Frame, has_highlights},
+    highlights::Frame,
 };
 
-/// Tells the program to copy the HDR screens, write them to its output and end.
+/// Tells the program to copy the HDR screens and answer about them through its input and output.
 pub const HDR_ARGUMENT: &str = "--copy-hdr-screens";
 /// A capture that is ready does not wait longer than this for the second copy.
 const PATIENCE: Duration = Duration::from_millis(800);
-const HEADER: usize = 5;
+/// What the process says once the screens are copied.
+const READY: u8 = 1;
 
 /// The second copy of the screens, on its way.
 pub(super) struct HdrCopy {
+    /// Closed when there is nothing to wait for.
+    ready: Receiver<()>,
+    is_ready: bool,
+    selection: Sender<Rect>,
     answer: Receiver<Vec<Frame>>,
-    frames: Option<Vec<Frame>>,
 }
 
 impl HdrCopy {
     /// Copy the HDR screens, if any.
     pub(super) fn start() -> Self {
-        let (sender, answer) = mpsc::channel();
-        if hdr_screens().is_empty() {
-            return Self { answer, frames: Some(Vec::new()) };
-        }
-        let _ = thread::Builder::new().name("eskaisrun-hdr".to_owned()).spawn(move || {
-            let frames = copied().unwrap_or_else(|error| {
-                eprintln!("[capture] HDR copy unavailable: {error}");
-                Vec::new()
+        let (say_ready, ready) = mpsc::channel();
+        let (selection, selected) = mpsc::channel();
+        let (send, answer) = mpsc::channel();
+        if !hdr_screens().is_empty() {
+            let _ = thread::Builder::new().name("eskaisrun-hdr".to_owned()).spawn(move || {
+                match ask(say_ready, &selected) {
+                    // The capture may not be waiting any more.
+                    Ok(frames) => drop(send.send(frames)),
+                    Err(error) => eprintln!("[capture] HDR copy unavailable: {error}"),
+                }
             });
-            let _ = sender.send(frames);
-        });
-        Self { answer, frames: None }
+        }
+        Self { ready, is_ready: false, selection, answer }
     }
 
     /// Whether the screens are copied, so this program may cover them.
     pub(super) fn is_done(&mut self) -> bool {
-        self.wait(Duration::ZERO);
-        self.frames.is_some()
+        self.is_ready |= self.ready.try_recv() != Err(TryRecvError::Empty);
+        self.is_ready
     }
 
-    pub(super) fn frames(&mut self) -> &[Frame] {
-        self.wait(PATIENCE);
-        self.frames.as_deref().unwrap_or_default()
-    }
-
-    fn wait(&mut self, patience: Duration) {
-        if self.frames.is_none() {
-            self.frames = match self.answer.recv_timeout(patience) {
-                Ok(frames) => Some(frames),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => Some(Vec::new()),
-            };
-        }
+    /// What the HDR screens showed in `part`.
+    pub(super) fn frames(&self, part: Rect) -> Vec<Frame> {
+        // Both fail at once without HDR screens.
+        let _ = self.selection.send(part);
+        self.answer.recv_timeout(PATIENCE).unwrap_or_default()
     }
 }
 
-fn copied() -> Result<Vec<Frame>, String> {
+/// Start the process, tell when it has copied the screens, and get the selected part from it.
+fn ask(say_ready: Sender<()>, selected: &Receiver<Rect>) -> Result<Vec<Frame>, String> {
     let text = |error: io::Error| error.to_string();
     let mut process = Command::new(std::env::current_exe().map_err(text)?)
         .arg(HDR_ARGUMENT)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(text)?;
     let mut answer = Vec::new();
-    let read = process.stdout.take().map(|mut output| output.read_to_end(&mut answer));
+    if let (Some(mut input), Some(mut output)) = (process.stdin.take(), process.stdout.take()) {
+        let copied = output.read_exact(&mut [0]);
+        drop(say_ready);
+        // Closing the input without a selection tells the process that the capture was cancelled.
+        if copied.is_ok()
+            && let Ok(part) = selected.recv()
+        {
+            for field in [part.left, part.top, part.width(), part.height()] {
+                input.write_all(&field.to_le_bytes()).map_err(text)?;
+            }
+            drop(input);
+            output.read_to_end(&mut answer).map_err(text)?;
+        }
+    }
     process.wait().map_err(text)?;
-    read.transpose().map_err(text)?;
     Ok(parsed(&answer))
 }
 
@@ -133,41 +144,69 @@ fn parsed(mut answer: &[u8]) -> Vec<Frame> {
 }
 
 fn first_frame(answer: &[u8]) -> Option<(Frame, &[u8])> {
-    let (header, rest) = answer.split_at_checked(HEADER * 4)?;
-    let mut fields = header.as_chunks::<4>().0.iter().map(|field| i32::from_le_bytes(*field));
-    let area = Rect::sized(fields.next()?, fields.next()?, fields.next()?, fields.next()?);
-    let white = u32::try_from(fields.next()?).ok()?;
+    let (area, rest) = rect(answer).filter(|(area, _)| !area.is_empty())?;
+    let (white, rest) = rest.split_first_chunk::<4>()?;
+    let white = u32::from_le_bytes(*white);
     let size = usize::try_from(i64::from(area.width()) * i64::from(area.height()) * 8).ok()?;
     let (pixels, rest) = rest.split_at_checked(size)?;
     Some((Frame { area, white, pixels: pixels.to_vec() }, rest))
 }
 
-/// Write to `output` the screens that show something brighter than white.
+fn rect(bytes: &[u8]) -> Option<(Rect, &[u8])> {
+    let (fields, rest) = bytes.split_first_chunk::<16>()?;
+    let mut fields = fields.as_chunks::<4>().0.iter().map(|field| i32::from_le_bytes(*field));
+    let area = Rect::sized(fields.next()?, fields.next()?, fields.next()?, fields.next()?);
+    Some((area, rest))
+}
+
+/// The other side of [`HdrCopy`]: copy the HDR screens, read which part is wanted, and write it.
 ///
 /// # Errors
-/// Returns an error when Direct3D cannot copy any screen, or nobody reads the answer.
-pub fn copy_hdr_screens(mut output: impl Write) -> Result<(), String> {
+/// Returns an error when Direct3D cannot copy a screen, or the capture ended without asking.
+pub fn copy_hdr_screens(mut input: impl Read, mut output: impl Write) -> Result<(), String> {
+    let text = |error: io::Error| error.to_string();
     // SAFETY: it takes a constant. Without it, scaled screens would report smaller sizes.
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let screens = hdr_screens();
-    if screens.is_empty() {
+    let mut frames = Vec::new();
+    for (adapter, screen, area, white) in
+        outputs(&hdr_screens()).map_err(|error| error.to_string())?
+    {
+        let pixels = copy_screen(&adapter, &screen, area).map_err(|error| error.to_string())?;
+        frames.push(Frame { area, white, pixels });
+    }
+    output.write_all(&[READY]).and_then(|()| output.flush()).map_err(text)?;
+
+    let mut request = [0; 16];
+    input.read_exact(&mut request).map_err(text)?;
+    let (part, _) = rect(&request).ok_or("There is no selection")?;
+    for frame in &frames {
+        write_part(frame, part, &mut output).map_err(text)?;
+    }
+    output.flush().map_err(text)
+}
+
+fn write_part(frame: &Frame, part: Rect, output: &mut impl Write) -> io::Result<()> {
+    let part = part.intersection(frame.area);
+    let (Ok(width), Ok(top), Ok(rows), Ok(left), Ok(columns)) = (
+        usize::try_from(frame.area.width()),
+        usize::try_from(part.top - frame.area.top),
+        usize::try_from(part.height()),
+        usize::try_from(part.left - frame.area.left),
+        usize::try_from(part.width()),
+    ) else {
+        return Ok(());
+    };
+    if part.is_empty() {
         return Ok(());
     }
-    let mut result = Ok(());
-    for (adapter, screen, area, white) in outputs(&screens).map_err(|error| error.to_string())? {
-        match copy_screen(&adapter, &screen, area) {
-            Ok(pixels) if has_highlights(&pixels, white) => {
-                let white = i32::try_from(white).unwrap_or(1_000);
-                for field in [area.left, area.top, area.width(), area.height(), white] {
-                    output.write_all(&field.to_le_bytes()).map_err(|error| error.to_string())?;
-                }
-                output.write_all(&pixels).map_err(|error| error.to_string())?;
-            }
-            Ok(_) => {}
-            Err(error) => result = Err(error.to_string()),
-        }
+    for field in [part.left, part.top, part.width(), part.height()] {
+        output.write_all(&field.to_le_bytes())?;
     }
-    result
+    output.write_all(&frame.white.to_le_bytes())?;
+    for line in frame.pixels.chunks_exact(width * 8).skip(top).take(rows) {
+        output.write_all(line.get(left * 8..(left + columns) * 8).unwrap_or_default())?;
+    }
+    Ok(())
 }
 
 /// A screen that is showing HDR now.
@@ -403,6 +442,21 @@ fn first_image(copies: &IDXGIOutputDuplication) -> windows::core::Result<IDXGIRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_selected_part_is_sent() {
+        let area = Rect::sized(-2, 0, 4, 3);
+        let pixels = (0..12_u8).flat_map(|pixel| [pixel; 8]).collect();
+        let frame = Frame { area, white: 2_000, pixels };
+        let mut answer = Vec::new();
+        write_part(&frame, Rect::sized(0, 1, 50, 50), &mut answer).unwrap();
+        write_part(&frame, Rect::sized(2, 0, 50, 50), &mut answer).unwrap();
+        let pixels = [6_u8, 7, 10, 11].iter().flat_map(|pixel| [*pixel; 8]).collect();
+        assert_eq!(
+            parsed(&answer),
+            [Frame { area: Rect::sized(0, 1, 2, 2), white: 2_000, pixels }]
+        );
+    }
 
     #[test]
     fn answers_are_read_back_and_broken_ones_ignored() {

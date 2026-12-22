@@ -30,7 +30,7 @@ use super::{
     super::{address, last_os_error, pointer, wide},
     canvas::{Color, Mask, Rect},
     hdr::HdrCopy,
-    highlights::{may_have_lost, restore},
+    highlights::restore,
     paint::{Screenshot, Typeface},
     session::Monitor,
 };
@@ -164,11 +164,9 @@ impl Desktop {
         if copied == 0 { Err(last_os_error("BitBlt")) } else { Ok(Self { area, bitmap }) }
     }
 
-    /// Show in `part` what is brighter than white, as the second copies of the screens saw it.
-    pub(super) fn restore_highlights(&mut self, part: Rect, hdr: &mut HdrCopy) {
-        if may_have_lost(self.bitmap.pixels(), self.area, part) {
-            restore(self.bitmap.pixels_mut(), self.area, part, hdr.frames());
-        }
+    /// Give the HDR content of `part` the brightness it had on the screen.
+    pub(super) fn correct_hdr(&mut self, part: Rect, hdr: &HdrCopy) {
+        restore(self.bitmap.pixels_mut(), self.area, part, &hdr.frames(part));
     }
 }
 

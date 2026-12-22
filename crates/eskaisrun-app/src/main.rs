@@ -157,7 +157,7 @@ fn app_spec() -> AppSpec<Launcher> {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some(HDR_ARGUMENT) {
-        if let Err(error) = copy_hdr_screens(std::io::stdout().lock()) {
+        if let Err(error) = copy_hdr_screens(std::io::stdin().lock(), std::io::stdout().lock()) {
             eprintln!("[capture] {error}");
         }
         return;

@@ -1,12 +1,13 @@
-//! Brings back what an ordinary copy of the screen loses on HDR screens.
+//! Corrects what an ordinary copy of the screen gets wrong on HDR screens.
 //!
-//! That copy is exact up to the white of a window, and turns everything brighter into that same
-//! white. A second copy, in light instead of colours, tells how bright those pixels were. The whole
-//! picture then gives up a little brightness to make room for them.
+//! That copy is exact for ordinary windows. HDR content comes out too bright, because it takes 80
+//! nits for white whatever the screen calls white, and everything above is lost. A second copy, in
+//! light instead of colours, tells how bright each pixel was. When something is brighter than the
+//! white of a window, the whole picture gives up a little brightness to make room for it.
 
 use super::canvas::{Color, Point, Rect};
 
-/// The white of a window, as light.
+/// The white of a window, as light. For HDR content it is worth 80 nits.
 const WHITE: u64 = 1 << 16;
 /// Brighter than this many whites is all the same.
 const MAX_LIGHT: u64 = WHITE * 25 / 2;
@@ -25,9 +26,14 @@ pub(super) struct Frame {
     pub pixels: Vec<u8>,
 }
 
+/// The light of a pixel in both scales: against the white of a window, and against 80 nits.
+struct Light {
+    shown: [u64; 3],
+    absolute: [u64; 3],
+}
+
 impl Frame {
-    /// The light of the pixel at `at`, when it is brighter than white.
-    fn highlight(&self, at: Point) -> Option<[u64; 3]> {
+    fn light(&self, at: Point) -> Option<Light> {
         if !self.area.contains(at) {
             return None;
         }
@@ -35,23 +41,16 @@ impl Frame {
         let column = usize::try_from(at.x - self.area.left).ok()?;
         let width = usize::try_from(self.area.width()).ok()?;
         let start = (row * width + column) * 8;
-        highlight(self.pixels.get(start..start + 8)?, self.white)
+        let (channels, _) = self.pixels.get(start..start + 8)?.as_chunks::<2>();
+        let [red, green, blue, _] = channels else {
+            return None;
+        };
+        let halves = [red, green, blue].map(|half| u16::from_le_bytes(*half));
+        Some(Light {
+            shown: halves.map(|half| light(half, self.white)),
+            absolute: halves.map(|half| light(half, 1_000)),
+        })
     }
-}
-
-/// Whether any pixel of a copy is brighter than white.
-pub(super) fn has_highlights(pixels: &[u8], white: u32) -> bool {
-    pixels.as_chunks::<8>().0.iter().any(|pixel| highlight(pixel, white).is_some())
-}
-
-fn highlight(pixel: &[u8], white: u32) -> Option<[u64; 3]> {
-    let (channels, _) = pixel.as_chunks::<2>();
-    let [red, green, blue, _] = channels else {
-        return None;
-    };
-    let light = [red, green, blue].map(|half| light(u16::from_le_bytes(*half), white));
-    // Rounding can leave plain white slightly above itself.
-    light.iter().any(|light| *light > WHITE * 21 / 20).then_some(light)
 }
 
 /// The light of a 16-bit float, where negative means a colour outside the usual ones.
@@ -106,6 +105,18 @@ impl Steps {
         })
     }
 
+    /// Whether the ordinary copy shows another brightness than the screen did.
+    ///
+    /// What moved between the two copies matches neither scale, and stays as the first one saw it.
+    fn is_wrong(&self, light: &Light, color: Color) -> bool {
+        let seen = |light: [u64; 3]| same(self.color(light.map(|light| light.min(WHITE))), color);
+        if seen(light.shown) {
+            // Rounding can leave plain white slightly above itself.
+            return light.shown.iter().any(|light| *light > WHITE * 21 / 20);
+        }
+        seen(light.absolute)
+    }
+
     fn light(&self, color: Color) -> [u64; 3] {
         [16, 8, 0].map(|shift| {
             let step = usize::try_from((color >> shift) & 0xff).unwrap_or(0);
@@ -131,32 +142,7 @@ fn same(a: Color, b: Color) -> bool {
     })
 }
 
-/// Whether so much of `part` is as bright as a channel gets that brightness may be missing.
-pub(super) fn may_have_lost(shot: &[Color], area: Rect, part: Rect) -> bool {
-    let part = part.intersection(area);
-    let (Ok(width), Ok(top), Ok(rows), Ok(left), Ok(columns)) = (
-        usize::try_from(area.width()),
-        usize::try_from(part.top - area.top),
-        usize::try_from(part.height()),
-        usize::try_from(part.left - area.left),
-        usize::try_from(part.width()),
-    ) else {
-        return false;
-    };
-    let lines = shot.chunks_exact(width.max(1)).skip(top).take(rows);
-    let full = lines
-        .flat_map(|line| line.iter().skip(left).take(columns))
-        .filter(|color| [16, 8, 0].iter().any(|shift| (*color >> shift) & 0xff == 0xff))
-        .count();
-    is_enough(full, rows * columns)
-}
-
-/// A handful of bright pixels is not worth changing the whole picture.
-const fn is_enough(found: usize, total: usize) -> bool {
-    found > 0 && found * 1_000 >= total
-}
-
-/// Show in `part` of a copy of the screen the brightness it lost. `pixels` has the rows of `area`.
+/// Correct `part` of a copy of the screen. `pixels` has the rows of `area`.
 pub(super) fn restore(pixels: &mut [Color], area: Rect, part: Rect, frames: &[Frame]) {
     let part = part.intersection(area);
     let (Ok(width), Ok(top), Ok(rows), Ok(left), Ok(columns)) = (
@@ -172,30 +158,28 @@ pub(super) fn restore(pixels: &mut [Color], area: Rect, part: Rect, frames: &[Fr
         return;
     }
     let steps = Steps::new();
-    // What moved between the two copies stays as the first one saw it.
-    let lost = |at: Point, color: Color| {
-        frames
-            .iter()
-            .find_map(|frame| frame.highlight(at))
-            .filter(|light| same(steps.color(light.map(|light| light.min(WHITE))), color))
+    let wrong = |at: Point, color: Color| {
+        let light = frames.iter().find_map(|frame| frame.light(at))?;
+        steps.is_wrong(&light, color).then_some(light.shown)
     };
     let (mut found, mut peak) = (0_usize, WHITE);
     let lines = pixels.chunks_exact(width).skip(top).take(rows);
     for (line, y) in lines.zip(part.top..) {
         for (color, x) in line.iter().skip(left).take(columns).zip(part.left..) {
-            if let Some(light) = lost(Point { x, y }, *color) {
+            if let Some(light) = wrong(Point { x, y }, *color) {
                 found += 1;
                 peak = light.into_iter().fold(peak, u64::max);
             }
         }
     }
-    if !is_enough(found, rows * columns) {
+    // A handful of pixels is not worth changing the whole picture.
+    if found == 0 || found * 1_000 < rows * columns {
         return;
     }
     let lines = pixels.chunks_exact_mut(width).skip(top).take(rows);
     for (line, y) in lines.zip(part.top..) {
         for (color, x) in line.iter_mut().skip(left).take(columns).zip(part.left..) {
-            let light = lost(Point { x, y }, *color).unwrap_or_else(|| steps.light(*color));
+            let light = wrong(Point { x, y }, *color).unwrap_or_else(|| steps.light(*color));
             let strongest = light.into_iter().fold(1, u64::max);
             let target = compressed(strongest, peak);
             *color = steps.color(light.map(|light| light * target / strongest));
@@ -264,9 +248,17 @@ mod tests {
         assert_eq!(bright, 0x00ff_ffff);
         assert!((0x00e0_e0e0..0x00f0_f0f0).contains(&white), "{white:x}");
         assert_eq!((color, dark), (0x0080_4020, 0x0010_1010));
+    }
 
-        assert!(may_have_lost(&pixels, area, area));
-        assert!(!may_have_lost(&pixels, area, Rect::sized(0, 0, 2, 1)));
+    #[test]
+    fn hdr_content_is_as_bright_as_it_was_next_to_ordinary_windows() {
+        // White is worth 240 nits here, and the ordinary copy takes 80 nits for white.
+        let area = Rect::sized(0, 0, 4, 1);
+        let mut pixels = vec![0x00ff_ffff, 0x00ff_ffff, 0x00ff_ffff, 0x0012_3456];
+        let second = [[0x4200; 3], [HALF_ONE; 3], [whites(1); 3], [0x3800; 3]];
+        let frame = Frame { white: 3_000, ..frame(area, &second) };
+        restore(&mut pixels, area, area, &[frame]);
+        assert_eq!(pixels, [0x00ff_ffff, 0x009c_9c9c, 0x00d5_d5d5, 0x0012_3456]);
     }
 
     #[test]
@@ -275,12 +267,10 @@ mod tests {
         let before = vec![0x00ff_ffff, 0x0012_3456];
         let mut pixels = before.clone();
         let plain = frame(area, &[[HALF_ONE; 3]; 2]);
-        assert!(!has_highlights(&plain.pixels, plain.white));
         restore(&mut pixels, area, area, &[plain]);
         assert_eq!(pixels, before);
         // The bright pixel is outside the selection.
         let bright = frame(area, &[[HALF_ONE; 3], [whites(1); 3]]);
-        assert!(has_highlights(&bright.pixels, bright.white));
         restore(&mut pixels, area, Rect::sized(0, 0, 1, 1), &[bright]);
         assert_eq!(pixels, before);
     }

@@ -229,7 +229,7 @@ fn with_overlay<T>(action: impl FnOnce(&mut Overlay) -> T) -> Option<T> {
 impl Overlay {
     fn into_picture(mut self) -> Option<Vec<u8>> {
         let selection = self.session.selection()?;
-        self.desktop.restore_highlights(selection, &mut self.hdr);
+        self.desktop.correct_hdr(selection, &self.hdr);
         paint::picture(&self.desktop, &self.font, &self.session)
     }
 
