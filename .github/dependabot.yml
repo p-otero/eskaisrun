@@ -4,10 +4,16 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    # One pull request for all of them: each one costs a full Windows run.
+    groups:
+      all:
+        patterns: ["*"]
 
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    # One pull request for all of them: each one costs a full Windows run.
+    groups:
+      all:
+        patterns: ["*"]

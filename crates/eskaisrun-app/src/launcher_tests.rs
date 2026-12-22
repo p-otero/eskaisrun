@@ -1,4 +1,4 @@
-use std::sync::{LazyLock, mpsc::Receiver};
+use std::sync::mpsc::Receiver;
 
 use eskaisrun_core::clipboard::ClipKind;
 use eskaisrun_providers::clipboard::ClipboardImage;
@@ -12,8 +12,8 @@ use crate::{
 };
 
 const DAY: i64 = 86_400_000;
-/// One clock for every entry of a test, so their order never depends on how fast it runs.
-static NOW: LazyLock<i64> = LazyLock::new(epoch_millis);
+/// 2026-12-22 12:00 UTC. The clock is stopped, so dates and order never depend on when tests run.
+const NOW: i64 = 1_797_940_800_000;
 
 /// The real view and keys, without a window, with workers that only record requests.
 struct Harness {
@@ -31,6 +31,7 @@ impl Harness {
             command_states: Vec::new(),
             runtime,
             native_hwnd: Arc::new(AtomicIsize::new(0)),
+            clock: || Clock { now: NOW, offset: 0 },
             search_notify: Arc::new(|| {}),
         });
         let ui = App::new(app_spec())
@@ -52,7 +53,16 @@ impl Harness {
         harness
     }
 
+    /// Draw once every search has finished, as the window does when it is notified.
     fn frame(&mut self) {
+        self.ui.update(|launcher, _| {
+            if launcher.clipboard_search.settle() {
+                launcher.collect_clips();
+            }
+            if launcher.root_search.settle() {
+                launcher.collect_root();
+            }
+        });
         self.ui.frame(1.0 / 60.0);
     }
 
@@ -93,7 +103,7 @@ impl Harness {
 }
 
 fn clip(id: i64, text: &str) -> ClipboardEntry {
-    let at = *NOW - id;
+    let at = NOW - id;
     ClipboardEntry {
         id,
         text: text.to_owned(),

@@ -16,7 +16,7 @@ impl ClipboardSearch {
     #[must_use]
     pub fn new(entries: Vec<ClipboardEntry>) -> Self {
         let mut search = Self::new_with_notify(entries, Arc::new(|| {}));
-        search.index.settle(8);
+        search.index.settle();
         search
     }
 
@@ -33,12 +33,9 @@ impl ClipboardSearch {
     }
 
     /// Replace the history and wait for its matches, so the caller can keep its selection.
-    ///
-    /// This takes a moment. The limit, a quarter of a second, only matters on a busy machine,
-    /// where giving up early would leave another entry selected.
     pub fn refresh_entries(&mut self, entries: Vec<ClipboardEntry>) {
         self.replace_entries(entries);
-        self.index.settle(16);
+        self.index.settle();
     }
 
     pub fn replace_entries(&mut self, entries: Vec<ClipboardEntry>) {
@@ -52,6 +49,11 @@ impl ClipboardSearch {
     #[must_use]
     pub fn tick(&mut self, timeout_millis: u64) -> bool {
         self.index.tick(timeout_millis)
+    }
+
+    /// Wait until every match is in. Returns whether the matches changed.
+    pub fn settle(&mut self) -> bool {
+        self.index.settle()
     }
 
     #[must_use]

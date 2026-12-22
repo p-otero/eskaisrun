@@ -149,6 +149,52 @@ public static class EskaisRunNative
 
 Add-Type -AssemblyName System.Drawing
 
+if (-not ("EskaisRunFrame" -as [type])) {
+    Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+
+public static class EskaisRunFrame
+{
+    // How many pixels differ. Frames of different sizes differ completely.
+    public static int CountChanges(Bitmap before, Bitmap after)
+    {
+        if (before == null || before.Size != after.Size) return int.MaxValue;
+        int[] left = Read(before);
+        int[] right = Read(after);
+        int changes = 0;
+        for (int index = 0; index < left.Length; index++)
+        {
+            if (left[index] != right[index]) changes++;
+        }
+        return changes;
+    }
+
+    private static int[] Read(Bitmap bitmap)
+    {
+        Rectangle area = new Rectangle(Point.Empty, bitmap.Size);
+        BitmapData data = bitmap.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+        try
+        {
+            int[] pixels = new int[bitmap.Width * bitmap.Height];
+            Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+            return pixels;
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+    }
+}
+"@
+}
+
+# A blinking text cursor changes fewer pixels than this.
+$script:CaretPixels = 200
+# The last frame that `Wait-EskaisRunRedraw` accepted.
+$script:SettledFrame = $null
+
 function Wait-EskaisRunWindow {
     param(
         [Parameter(Mandatory = $true)]
@@ -181,15 +227,15 @@ function Set-EskaisRunForeground {
     # this, `CopyFromScreen` captures whatever window covers the launcher.
     [void][EskaisRunNative]::ShowWindow($Handle, 9) # SW_RESTORE
     [void][EskaisRunNative]::BringWindowToTop($Handle)
-    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
     while ([DateTime]::UtcNow -lt $deadline) {
         [void][EskaisRunNative]::SetForegroundWindow($Handle)
         if ([EskaisRunNative]::GetForegroundWindow() -eq $Handle) {
-            break
+            return
         }
         Start-Sleep -Milliseconds 50
     }
-    Start-Sleep -Milliseconds 150
+    throw "HWND $Handle could not take the focus."
 }
 
 function Send-EskaisRunText {
@@ -229,6 +275,31 @@ function Hide-EskaisRunWindow {
     [void][EskaisRunNative]::PostMessage($Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
 }
 
+function Wait-EskaisRunHidden {
+    param([Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process)
+
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([EskaisRunNative]::FindLauncher($Process.Id) -ne [IntPtr]::Zero) {
+        if ([DateTime]::UtcNow -gt $deadline) {
+            throw "The launcher is still open."
+        }
+        Start-Sleep -Milliseconds 15
+    }
+}
+
+# Waits for the launcher to take the focus by itself, without helping it.
+function Wait-EskaisRunFocus {
+    param([Parameter(Mandatory = $true)][IntPtr]$Handle)
+
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([EskaisRunNative]::GetForegroundWindow() -ne $Handle) {
+        if ([DateTime]::UtcNow -gt $deadline) {
+            throw "The launcher opened without taking the focus."
+        }
+        Start-Sleep -Milliseconds 15
+    }
+}
+
 function Test-EskaisRunWindowVisible {
     param([Parameter(Mandatory = $true)][IntPtr]$Handle)
 
@@ -248,13 +319,8 @@ function Get-EskaisRunWorkingSetPrivateMb {
     return [Math]::Round($counter.WorkingSetPrivate / 1MB, 2)
 }
 
-function Save-EskaisRunWindowScreenshot {
-    param(
-        [Parameter(Mandatory = $true)][IntPtr]$Handle,
-        [Parameter(Mandatory = $true)][string]$Path
-    )
-
-    Set-EskaisRunForeground -Handle $Handle
+function Get-EskaisRunFrame {
+    param([Parameter(Mandatory = $true)][IntPtr]$Handle)
 
     $rect = New-Object EskaisRunNative+RECT
     if (-not [EskaisRunNative]::GetWindowRect($Handle, [ref]$rect)) {
@@ -265,11 +331,6 @@ function Save-EskaisRunWindowScreenshot {
     $height = $rect.Bottom - $rect.Top
     if ($width -le 0 -or $height -le 0) {
         throw "Invalid window bounds ${width}x${height}."
-    }
-
-    $parent = Split-Path -Parent $Path
-    if ($parent) {
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
     }
 
     $bitmap = New-Object System.Drawing.Bitmap -ArgumentList $width, $height
@@ -283,16 +344,67 @@ function Save-EskaisRunWindowScreenshot {
             $bitmap.Size,
             [System.Drawing.CopyPixelOperation]::SourceCopy
         )
-        $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
     }
     finally {
         $graphics.Dispose()
-        $bitmap.Dispose()
     }
+    return $bitmap
+}
+
+# Waits until the window shows something new and has stopped changing. A key that does nothing
+# fails here instead of leaving a wrong screenshot behind.
+function Wait-EskaisRunRedraw {
+    param(
+        [Parameter(Mandatory = $true)][IntPtr]$Handle,
+        [string]$After = "the last key",
+        [int]$StableMs = 150,
+        [int]$TimeoutMs = 10000
+    )
+
+    Set-EskaisRunForeground -Handle $Handle
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $latest = $null
+    $stableSince = 0
+    while ($watch.ElapsedMilliseconds -lt $TimeoutMs) {
+        $frame = Get-EskaisRunFrame -Handle $Handle
+        $moved = [EskaisRunFrame]::CountChanges($latest, $frame) -gt $script:CaretPixels
+        if ($null -ne $latest) { $latest.Dispose() }
+        $latest = $frame
+        if ($moved) { $stableSince = $watch.ElapsedMilliseconds }
+
+        $stable = $watch.ElapsedMilliseconds - $stableSince -ge $StableMs
+        if ($stable -and
+            [EskaisRunFrame]::CountChanges($script:SettledFrame, $latest) -gt $script:CaretPixels) {
+            if ($null -ne $script:SettledFrame) { $script:SettledFrame.Dispose() }
+            $script:SettledFrame = $latest
+            return
+        }
+        Start-Sleep -Milliseconds 15
+    }
+
+    if ($null -ne $latest) { $latest.Dispose() }
+    throw "Nothing changed on screen after $After."
+}
+
+# Waits for the result of the last key and saves it.
+function Save-EskaisRunWindowScreenshot {
+    param(
+        [Parameter(Mandatory = $true)][IntPtr]$Handle,
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$StableMs = 150
+    )
+
+    Wait-EskaisRunRedraw -Handle $Handle -After "the keys of $(Split-Path -Leaf $Path)" -StableMs $StableMs
+
+    $parent = Split-Path -Parent $Path
+    if ($parent) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $script:SettledFrame.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
 
     return [pscustomobject]@{
         Path = $Path
-        Width = $width
-        Height = $height
+        Width = $script:SettledFrame.Width
+        Height = $script:SettledFrame.Height
     }
 }

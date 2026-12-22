@@ -10,6 +10,9 @@ use nucleo::{
     pattern::{CaseMatching, Normalization},
 };
 
+/// How long each wait for the matcher lasts before it is asked again.
+const SETTLE_STEP_MILLIS: u64 = 1_000;
+
 /// Extracts the searchable text of one item.
 pub type ItemKey<T> = Arc<dyn Fn(&T) -> String + Send + Sync>;
 
@@ -83,10 +86,17 @@ impl<T: Send + Sync + 'static> FuzzyIndex<T> {
             .collect()
     }
 
-    pub fn settle(&mut self, timeout_millis: u64) {
-        for _ in 0..16 {
-            if !self.matcher.tick(timeout_millis).running {
-                break;
+    /// Wait until every match is in. Returns whether the matches changed.
+    ///
+    /// Matching a finite list always ends, so this has no time limit: giving up early would return
+    /// the matches of an older query.
+    pub fn settle(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            let status = self.matcher.tick(SETTLE_STEP_MILLIS);
+            changed |= status.changed;
+            if !status.running {
+                return changed;
             }
         }
     }
@@ -97,7 +107,7 @@ impl<T: Send + Sync + 'static> FuzzyIndex<T> {
         T: Clone,
     {
         self.set_query(query);
-        self.settle(8);
+        self.settle();
         self.matched(limit)
     }
 }
@@ -109,7 +119,7 @@ mod tests {
     fn index(items: Vec<String>) -> FuzzyIndex<String> {
         let mut index = FuzzyIndex::new(Arc::new(|item: &String| item.clone()), Arc::new(|| {}));
         index.replace_items(items);
-        index.settle(8);
+        index.settle();
         index
     }
 
@@ -125,7 +135,7 @@ mod tests {
     fn matched_limit_is_bounded_and_query_is_tracked() {
         let mut index = index((0..10).map(|number| format!("item {number}")).collect());
         index.set_query("item");
-        index.settle(8);
+        index.settle();
         assert_eq!(index.matched(4).len(), 4);
         assert_eq!(index.query(), "item");
     }

@@ -1,7 +1,8 @@
 //! Text the launcher shows: one-line titles, dates, sizes and shortcuts.
 
 use eskaisrun_core::clipboard::ClipSection;
-use eskaisrun_providers::clipboard::{ClipboardEntry, StoredCommandHotkey};
+use eskaisrun_platform::windows::local_offset_millis;
+use eskaisrun_providers::clipboard::{ClipboardEntry, StoredCommandHotkey, epoch_millis};
 use rune::{Mods, PhysicalKeyCode};
 
 const MINUTE: i64 = 60_000;
@@ -10,13 +11,17 @@ const DAY: i64 = 24 * HOUR;
 const TITLE_CHARS: usize = 120;
 
 /// Current time and time zone, read once per refresh.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Clock {
     pub now: i64,
     pub offset: i64,
 }
 
 impl Clock {
+    pub(crate) fn system() -> Self {
+        Self { now: epoch_millis(), offset: local_offset_millis() }
+    }
+
     const fn today_start(self) -> i64 {
         (self.now + self.offset).div_euclid(DAY) * DAY - self.offset
     }

@@ -81,7 +81,7 @@ impl RootSearch {
     #[must_use]
     pub fn new(items: Vec<RootItem>) -> Self {
         let mut search = Self::new_with_notify(items, Arc::new(|| {}));
-        search.index.settle(8);
+        search.index.settle();
         search
     }
 
@@ -103,6 +103,11 @@ impl RootSearch {
     #[must_use]
     pub fn tick(&mut self, timeout_millis: u64) -> bool {
         self.index.tick(timeout_millis)
+    }
+
+    /// Wait until every match is in. Returns whether the matches changed.
+    pub fn settle(&mut self) -> bool {
+        self.index.settle()
     }
 
     #[must_use]

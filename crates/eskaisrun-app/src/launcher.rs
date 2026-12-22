@@ -20,10 +20,9 @@ use eskaisrun_core::{
     clipboard::{ClipAction, ClipFilter, ClipSection, clip_actions},
     root_item_actions,
 };
-use eskaisrun_platform::windows::local_offset_millis;
 use eskaisrun_providers::{
     applications::{ApplicationEntry, ApplicationPackaging},
-    clipboard::{ClipboardEntry, ClipboardSearch, CommandState, epoch_millis},
+    clipboard::{ClipboardEntry, ClipboardSearch, CommandState},
     root_search::{RootItem, RootSearch},
 };
 use rune::{AppHandle, Key, KeyEvent, TextEdit, Tx};
@@ -68,6 +67,8 @@ pub(crate) struct LauncherStartup {
     pub command_states: Vec<(CommandId, CommandState)>,
     pub runtime: UiRuntime,
     pub native_hwnd: Arc<AtomicIsize>,
+    /// Reads the time; tests stop it, so dates never depend on when they run.
+    pub clock: fn() -> Clock,
     /// Called from search threads when more matches are ready.
     pub search_notify: Arc<dyn Fn() + Send + Sync>,
 }
@@ -86,6 +87,7 @@ pub(crate) struct Launcher {
     pub editing: Option<Editing>,
     pub confirm_clear: bool,
     pub clock: Clock,
+    read_clock: fn() -> Clock,
     /// Set once the window exists; headless tests run without either.
     pub window: Option<AppHandle<Self>>,
     pub platform: Option<PlatformRuntime>,
@@ -122,7 +124,8 @@ impl Launcher {
             recording_hotkey: None,
             editing: None,
             confirm_clear: false,
-            clock: Clock::default(),
+            clock: (startup.clock)(),
+            read_clock: startup.clock,
             window: None,
             platform: None,
             preview: None,
@@ -278,7 +281,7 @@ impl Launcher {
     }
 
     fn collect_clips(&mut self) {
-        self.clock = Clock { now: epoch_millis(), offset: local_offset_millis() };
+        self.clock = (self.read_clock)();
         self.clips = self.clipboard_search.results_for(self.filter, CLIPBOARD_RESULT_LIMIT);
         // Search results are ranked by match, so headings only make sense without a query.
         let sectioned = self.state.query().is_empty();

@@ -108,6 +108,20 @@ A significant regression should be called out in the PR even when it is not yet 
 
 Required CI runs on GitHub-hosted runners. Everything that builds runs on `windows-latest`, because Windows is the supported product platform; formatting, architecture and dependency checks run on Linux, where minutes cost less. Performance validation is started by hand and compares two builds on the same machine.
 
+Windows minutes are the scarce resource, so CI spends them on compiling as little as possible:
+
+- `main` saves the dependency cache and pull requests only read it;
+- test builds carry no debug symbols, and the release build of CI skips LTO. The Release workflow builds with the full profile and checks the result before publishing it;
+- the Release workflow finds out on Linux whether there is anything to publish;
+- Dependabot opens one pull request with every update.
+
+### No timing in tests
+
+A test result never depends on how fast the machine is:
+
+- wait for the condition itself (`settle`, a channel, `Wait-EskaisRunRedraw`), not for an amount of time. A time limit only reports a failure; it never decides the result;
+- stop the clock: `LauncherStartup::clock` gives tests a fixed date.
+
 Tags matching `v*` build a release binary, generate SHA-256 checksums and create a GitHub Release with a per-user Inno Setup installer (`EskaisRun-<version>-setup.exe`). Release builds are GUI-subsystem executables verified by `scripts/verify-gui-subsystem.ps1`. Code signing, WinGet and auto-update remain explicitly deferred.
 
 ## Definition of Done

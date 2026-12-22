@@ -94,6 +94,7 @@ fn start_launcher(
         command_states: clipboard.command_states,
         runtime: UiRuntime { worker: clipboard.worker, applications: applications.worker },
         native_hwnd: Arc::clone(native_hwnd),
+        clock: text::Clock::system,
         search_notify: Arc::new(move || {
             search_window.update_if(|launcher, _| launcher.on_matches());
         }),

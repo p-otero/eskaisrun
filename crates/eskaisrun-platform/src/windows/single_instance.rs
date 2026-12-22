@@ -161,32 +161,29 @@ fn signal_existing(suffix: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
-    use std::time::{Duration, Instant};
+    use std::{sync::mpsc, time::Duration};
+
+    /// Only a broken signal gets this far; it reports the failure instead of hanging.
+    const NO_SIGNAL: Duration = Duration::from_secs(30);
 
     #[test]
     fn second_claim_signals_the_primary_instance() -> Result<(), String> {
         let suffix = format!("Test{}", std::process::id());
-        let activations = Arc::new(AtomicUsize::new(0));
+        let (activated, activations) = mpsc::channel();
 
-        let primary = claim_named(&suffix, {
-            let activations = Arc::clone(&activations);
-            move || {
-                activations.fetch_add(1, Ordering::SeqCst);
-            }
+        let primary = claim_named(&suffix, move || {
+            let _ = activated.send(());
         })?;
         assert!(matches!(primary, SingleInstance::Primary(_)));
 
         let secondary = claim_named(&suffix, || {})?;
         assert!(matches!(secondary, SingleInstance::Secondary));
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while activations.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(activations.load(Ordering::SeqCst), 1);
+        assert_eq!(activations.recv_timeout(NO_SIGNAL), Ok(()));
 
+        // Dropping the primary ends its thread, so no other signal can still arrive.
         drop(primary);
+        assert_eq!(activations.try_iter().count(), 0);
         Ok(())
     }
 }
