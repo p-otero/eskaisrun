@@ -151,26 +151,29 @@ impl RootItemAction {
     }
 }
 
+/// What decides the actions of a Root Search item, besides its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RootItemTraits {
+    pub has_alias: bool,
+    pub has_hotkey: bool,
+    pub supports_administrator_actions: bool,
+}
+
 /// Action panel entries for a selected Root Search item.
 #[must_use]
-pub fn root_item_actions(
-    kind: RootItemKind,
-    has_alias: bool,
-    has_hotkey: bool,
-    supports_administrator_actions: bool,
-) -> Vec<RootItemAction> {
+pub fn root_item_actions(kind: RootItemKind, traits: RootItemTraits) -> Vec<RootItemAction> {
     let mut actions = vec![RootItemAction::Open];
-    if kind == RootItemKind::Application && supports_administrator_actions {
+    if kind == RootItemKind::Application && traits.supports_administrator_actions {
         actions.push(RootItemAction::RunAsAdministrator);
         actions.push(RootItemAction::ShowInExplorer);
     }
 
     actions.push(RootItemAction::Configure(RootConfigAction::SetHotkey));
-    if has_hotkey {
+    if traits.has_hotkey {
         actions.push(RootItemAction::Configure(RootConfigAction::ClearHotkey));
     }
     actions.push(RootItemAction::Configure(RootConfigAction::SetAlias));
-    if has_alias {
+    if traits.has_alias {
         actions.push(RootItemAction::Configure(RootConfigAction::ClearAlias));
     }
     actions
@@ -269,7 +272,7 @@ impl LauncherState {
     }
 
     /// Reset the launcher to Root Search for a normal launcher activation.
-    pub fn reset_for_root_show(&mut self) {
+    pub const fn reset_for_root_show(&mut self) {
         self.active_view = LauncherViewId::RootSearch;
         self.view_origin = ViewOrigin::RootSearch;
         self.mode = LauncherMode::Search;
@@ -279,7 +282,7 @@ impl LauncherState {
 
     /// Keep M1 callers source-compatible while normal launcher activation
     /// continues to mean Root Search.
-    pub fn reset_for_show(&mut self) {
+    pub const fn reset_for_show(&mut self) {
         self.reset_for_root_show();
     }
 
@@ -474,7 +477,8 @@ mod tests {
 
     #[test]
     fn action_panel_splits_by_item_kind() {
-        let command_actions = root_item_actions(RootItemKind::BuiltInCommand, false, false, false);
+        let command_actions =
+            root_item_actions(RootItemKind::BuiltInCommand, RootItemTraits::default());
         assert_eq!(
             command_actions,
             vec![
@@ -484,7 +488,9 @@ mod tests {
             ]
         );
 
-        let packaged_actions = root_item_actions(RootItemKind::Application, true, true, false);
+        let packaged =
+            RootItemTraits { has_alias: true, has_hotkey: true, ..RootItemTraits::default() };
+        let packaged_actions = root_item_actions(RootItemKind::Application, packaged);
         assert!(packaged_actions.iter().all(|action| !matches!(
             action,
             RootItemAction::RunAsAdministrator | RootItemAction::ShowInExplorer
@@ -496,7 +502,10 @@ mod tests {
             packaged_actions.contains(&RootItemAction::Configure(RootConfigAction::ClearAlias))
         );
 
-        let classic_actions = root_item_actions(RootItemKind::Application, true, true, true);
+        let classic_actions = root_item_actions(
+            RootItemKind::Application,
+            RootItemTraits { supports_administrator_actions: true, ..packaged },
+        );
         assert!(classic_actions.contains(&RootItemAction::RunAsAdministrator));
         assert!(classic_actions.contains(&RootItemAction::ShowInExplorer));
     }

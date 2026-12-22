@@ -27,6 +27,12 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Technologies stay behind the crate that owns them, also through other dependencies.
+deny = [
+  { crate = "rusqlite", wrappers = ["eskaisrun-providers"] },
+  { crate = "global-hotkey", wrappers = ["eskaisrun-platform"] },
+  { crate = "rune", wrappers = ["eskaisrun"] },
+]
 
 [sources]
 unknown-registry = "deny"

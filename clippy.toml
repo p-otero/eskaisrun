@@ -1,0 +1,18 @@
+# Limits for `[workspace.lints]` in Cargo.toml. Raising one is an architecture decision, not a fix.
+cognitive-complexity-threshold = 20
+excessive-nesting-threshold = 5
+too-many-arguments-threshold = 6
+too-many-lines-threshold = 80
+max-fn-params-bools = 2
+max-struct-bools = 3
+
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "std::env::set_var", reason = "changes state other threads read; pass the value instead" },
+    { path = "std::env::remove_var", reason = "changes state other threads read; pass the value instead" },
+    { path = "std::thread::spawn", reason = "use thread::Builder with a name, so crashes and profiles say which thread it was" },
+]

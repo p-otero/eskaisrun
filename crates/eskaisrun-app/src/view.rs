@@ -22,7 +22,7 @@ use crate::{
     text::{byte_size, clip_title, count, fallback_glyph, one_line},
 };
 
-pub const WINDOW_SIZE: (f32, f32) = (780.0, 500.0);
+pub(crate) const WINDOW_SIZE: (f32, f32) = (780.0, 500.0);
 const LIST_WIDTH: f32 = 312.0;
 /// `--control-height-sm`: rows, menu items and toggles.
 const ROW_HEIGHT: f32 = 32.0;
@@ -31,13 +31,13 @@ const SECTION_HEIGHT: f32 = 28.0;
 const ICON_SIZE: f32 = 16.0;
 
 /// Font files of the app: Geist, the Eskais typeface. Licence: `assets/fonts/OFL.txt`.
-pub const FONTS: &[&[u8]] = &[
+pub(crate) const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist-Regular.ttf"),
     include_bytes!("../assets/fonts/Geist-Medium.ttf"),
     include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
 ];
 /// Sans and mono families. The Windows ones cover scripts Geist lacks.
-pub const FAMILIES: (&str, &str) =
+pub(crate) const FAMILIES: (&str, &str) =
     ("Geist, Segoe UI Variable, Segoe UI", "Geist Mono, Cascadia Mono, Consolas");
 
 // The type scale of eskais-ui: `body-sm`, `caption` and `entry`.
@@ -90,7 +90,7 @@ fn paint(pick: impl FnOnce(&Palette) -> Color) -> Color {
     PALETTE.with(pick)
 }
 
-pub fn view(launcher: &Launcher, _: &mut Cx<Launcher>) -> El {
+pub(crate) fn view(launcher: &Launcher, _: &mut Cx<Launcher>) -> El {
     let clipboard = launcher.state.active_view() == LauncherViewId::ClipboardHistory;
     let content = if clipboard { clipboard_content(launcher) } else { root_content(launcher) };
     let mut root = col()
@@ -170,27 +170,13 @@ fn clipboard_content(launcher: &Launcher) -> El {
         };
     }
     let selected = launcher.selected_clip().map(|entry| clip_key(entry.id));
-    let list =
-        col()
-            .key("clips")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                launcher.clip_rows.len(),
-                ROW_HEIGHT,
-                |s: &Launcher, index| match s.clip_rows[index] {
-                    ClipRow::Section(section) => Cow::Borrowed(section.label()),
-                    ClipRow::Entry(entry) => Cow::Owned(clip_key(s.clips[entry].id)),
-                },
-                |s: &Launcher, index| match s.clip_rows[index] {
-                    ClipRow::Section(section) => row().h(SECTION_HEIGHT).px(10.0).center_y().child(
-                        text(section.label()).font(LABEL).color(paint(|c| c.muted_foreground)),
-                    ),
-                    ClipRow::Entry(entry) => clip_row(s, entry),
-                },
-            )
-            .virtual_selected_row(selected.as_deref())
-            .reveal_selected(true);
+    let list = col()
+        .key("clips")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(launcher.clip_rows.len(), ROW_HEIGHT, list_row_key, list_row)
+        .virtual_selected_row(selected.as_deref())
+        .reveal_selected(true);
 
     let mut content = row().w_full().grow(1.0).min_h(0.0).child(
         col()
@@ -213,8 +199,32 @@ fn clip_key(id: i64) -> String {
     format!("clip-{id}")
 }
 
+fn list_row_key(launcher: &Launcher, index: usize) -> Cow<'_, str> {
+    match launcher.clip_rows.get(index) {
+        Some(ClipRow::Section(section)) => Cow::Borrowed(section.label()),
+        Some(ClipRow::Entry(entry)) => {
+            launcher.clips.get(*entry).map_or_default(|entry| Cow::Owned(clip_key(entry.id)))
+        }
+        None => Cow::default(),
+    }
+}
+
+fn list_row(launcher: &Launcher, index: usize) -> El {
+    match launcher.clip_rows.get(index) {
+        Some(ClipRow::Section(section)) => row()
+            .h(SECTION_HEIGHT)
+            .px(10.0)
+            .center_y()
+            .child(text(section.label()).font(LABEL).color(paint(|c| c.muted_foreground))),
+        Some(ClipRow::Entry(entry)) => clip_row(launcher, *entry),
+        None => el(),
+    }
+}
+
 fn clip_row(launcher: &Launcher, index: usize) -> El {
-    let entry = &launcher.clips[index];
+    let Some(entry) = launcher.clips.get(index) else {
+        return el();
+    };
     let title = clip_title(entry);
     let mut content = item_row(ROW_HEIGHT, index == launcher.state.selected_result())
         .role("option")
@@ -325,7 +335,7 @@ fn image_preview(pixels: &Pixels) -> El {
 }
 
 fn points(pixels: u32) -> f32 {
-    u16::try_from(pixels).map_or(f32::from(u16::MAX), f32::from)
+    u16::try_from(pixels).map_or_else(|_| f32::from(u16::MAX), f32::from)
 }
 
 fn text_preview(entry: &ClipboardEntry, shown: &str) -> El {
@@ -419,7 +429,9 @@ fn root_content(launcher: &Launcher) -> El {
         .virtual_rows(
             launcher.root_results.len(),
             ROOT_ROW_HEIGHT,
-            |s: &Launcher, index| Cow::Owned(s.root_results[index].key.to_string()),
+            |s: &Launcher, index| {
+                s.root_results.get(index).map_or_default(|item| Cow::Owned(item.key.to_string()))
+            },
             root_row,
         )
         .virtual_selected_row(selected.as_deref())
@@ -436,7 +448,9 @@ fn root_content(launcher: &Launcher) -> El {
 }
 
 fn root_row(launcher: &Launcher, index: usize) -> El {
-    let item = &launcher.root_results[index];
+    let Some(item) = launcher.root_results.get(index) else {
+        return el();
+    };
     let selected = index == launcher.state.selected_result();
     let mut content = item_row(ROOT_ROW_HEIGHT, selected)
         .role("option")

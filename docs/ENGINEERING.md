@@ -24,6 +24,24 @@ EskaisRun is deliberately small, native, keyboard-first, and performance-sensiti
 
 The UI must not query SQLite, Win32 or KeePass directly. Provider/platform details stay behind explicit interfaces.
 
+## Enforced code rules
+
+CI fails on any of these. The configuration holds the full list; this is why it exists.
+
+| Rule | Where | Reason |
+|---|---|---|
+| No `unwrap`, `expect`, `panic!`, `[index]` or string slicing outside tests | `Cargo.toml` | The release profile aborts on panic, so one of these closes the launcher. |
+| Every `unsafe` block says why it is sound; `unsafe` only in `eskaisrun-platform` | `Cargo.toml` | Win32 calls are the only code the compiler cannot check. |
+| No `as` conversions | `Cargo.toml` | They truncate and change sign silently. |
+| Exceptions use `#[expect(..., reason = "...")]`, never `#[allow]` | `Cargo.toml` | An exception explains itself and disappears when it is no longer needed. |
+| Functions up to 80 lines, 6 arguments, 2 `bool` arguments, 5 levels of nesting | `clippy.toml` | Larger ones do more than one thing. |
+| Files up to 800 lines before their tests | `check-architecture.ps1` | Same, for modules. |
+| Each crate has a closed list of direct dependencies | `check-architecture.ps1` | A new dependency becomes a visible decision. |
+| `rusqlite`, `global-hotkey` and `rune` stay behind the crate that owns them | `deny.toml` | Covers indirect dependencies too. |
+| `view.rs` does not reach Windows, the workers or launching | `check-architecture.ps1` | Drawing reads state and never changes it. |
+
+Left out on purpose: `option_if_let_else` asks for closures where `if let` reads better, and `redundant_pub_crate` contradicts rustc's `unreachable_pub`. Enabling Clippy's whole `restriction` group is not a goal: its lints contradict each other.
+
 ## Dependency policy
 
 - Prefer the standard library and existing dependencies over adding another crate.

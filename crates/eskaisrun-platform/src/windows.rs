@@ -1,4 +1,4 @@
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "this module is the only door to the Win32 API")]
 
 pub mod apps;
 pub mod clipboard;
@@ -7,14 +7,13 @@ pub mod startup;
 pub mod tray;
 
 use std::{
-    collections::HashMap,
-    mem::size_of,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use windows_sys::Win32::{
-    Foundation::{FILETIME, HWND, SYSTEMTIME},
+    Foundation::{FILETIME, SYSTEMTIME},
     Graphics::Dwm::{
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         DwmSetWindowAttribute,
@@ -61,7 +60,7 @@ struct RegisteredHotkey {
 /// One process-global event handler routes both launcher and command hotkeys.
 pub struct HotkeyRegistry {
     manager: GlobalHotKeyManager,
-    registrations: HashMap<String, RegisteredHotkey>,
+    registrations: BTreeMap<String, RegisteredHotkey>,
     handlers: Arc<Mutex<HashMap<u32, HotkeyHandler>>>,
 }
 
@@ -88,7 +87,7 @@ impl HotkeyRegistry {
             }
         }));
 
-        Ok(Self { manager, registrations: HashMap::new(), handlers })
+        Ok(Self { manager, registrations: BTreeMap::new(), handlers })
     }
 
     /// Register or replace a named hotkey using global-hotkey canonical syntax.
@@ -173,8 +172,9 @@ impl Drop for HotkeyRegistry {
 
 #[must_use]
 pub fn foreground_window() -> Option<isize> {
+    // SAFETY: it takes no arguments and may return null, which is handled.
     let hwnd = unsafe { GetForegroundWindow() };
-    (!hwnd.is_null()).then_some(hwnd as isize)
+    (!hwnd.is_null()).then(|| address(hwnd))
 }
 
 /// Give the borderless launcher window rounded corners. Ignored before Windows 11.
@@ -183,9 +183,10 @@ pub fn style_launcher_window(hwnd: isize) {
     for (attribute, value) in
         [(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND), (DWMWA_USE_IMMERSIVE_DARK_MODE, 1)]
     {
+        // SAFETY: `value` outlives the call and `size` is its size. A stale window only fails.
         unsafe {
             let _ = DwmSetWindowAttribute(
-                hwnd as HWND,
+                pointer(hwnd),
                 attribute.cast_unsigned(),
                 (&raw const value).cast(),
                 size,
@@ -199,6 +200,7 @@ pub fn release_free_heap_memory() {
     // HEAP_OPTIMIZE_RESOURCES_INFORMATION: version 1, no flags.
     let request: [u32; 2] = [1, 0];
     // Best effort: without it the memory only stays reserved for this process.
+    // SAFETY: `request` has the layout this option expects and outlives the call.
     unsafe {
         HeapSetInformation(
             std::ptr::null_mut(),
@@ -220,6 +222,7 @@ pub fn local_offset_millis() -> i64 {
     let mut local = SYSTEMTIME::default();
     let mut local_file = FILETIME::default();
     let mut utc_file = FILETIME::default();
+    // SAFETY: every pointer comes from a live local of the type the call expects.
     unsafe {
         GetLocalTime(&raw mut local);
         GetSystemTimeAsFileTime(&raw mut utc_file);
@@ -234,6 +237,20 @@ pub fn local_offset_millis() -> i64 {
 
 fn last_os_error(operation: &str) -> String {
     format!("{operation} failed: {}", std::io::Error::last_os_error())
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// A window handle or pointer as a number, to store it or send it to another thread.
+fn address<T>(pointer: *const T) -> isize {
+    pointer.expose_provenance().cast_signed()
+}
+
+/// The inverse of [`address`].
+const fn pointer<T>(address: isize) -> *mut T {
+    std::ptr::with_exposed_provenance_mut(address.cast_unsigned())
 }
 
 #[cfg(test)]

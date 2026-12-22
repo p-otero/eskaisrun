@@ -5,7 +5,7 @@ use rune::Icon;
 /// A Lucide icon: 24 units square, drawn as two-unit strokes in the element's colour.
 macro_rules! lucide {
     ($($constant:ident $name:literal $body:literal)*) => {$(
-        pub static $constant: Icon = Icon {
+        pub(crate) static $constant: Icon = Icon {
             name: $name,
             view: 24.0,
             body: concat!(

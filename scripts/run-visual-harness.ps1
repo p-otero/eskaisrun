@@ -36,6 +36,8 @@ finally {
 }
 
 $screenshots = @()
+Add-Type -AssemblyName System.Windows.Forms
+$other = New-Object System.Windows.Forms.Form -Property @{ Text = "Another application" }
 try {
     $handle = Wait-EskaisRunWindow -Process $process
     Set-EskaisRunForeground -Handle $handle
@@ -122,6 +124,25 @@ try {
     $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "09-command-hotkey.png")
     $screenshots += [pscustomobject]@{ Name = "command-hotkey"; File = "09-command-hotkey.png"; Width = $capture.Width; Height = $capture.Height }
 
+    # The recorded shortcut opens Clipboard History while another application has the focus.
+    Hide-EskaisRunWindow -Handle $handle
+    $other.Show()
+    Set-EskaisRunForeground -Handle $other.Handle
+    if ([EskaisRunNative]::GetForegroundWindow() -ne $other.Handle) {
+        throw "The test window could not take the focus from the launcher."
+    }
+    if ([EskaisRunNative]::FindLauncher($process.Id) -ne [IntPtr]::Zero) {
+        throw "The launcher is still open, so the shortcut would prove nothing."
+    }
+    Send-EskaisRunChord -VirtualKey 0x53 -Modifiers @(0x11, 0x12) # Ctrl+Alt+S
+    $handle = Wait-EskaisRunWindow -Process $process -TimeoutMs 3000
+    Start-Sleep -Milliseconds 250
+    if ([EskaisRunNative]::GetForegroundWindow() -ne $handle) {
+        throw "The shortcut opened the launcher without giving it the focus."
+    }
+    $capture = Save-EskaisRunWindowScreenshot -Handle $handle -Path (Join-Path $OutputDir "10-global-shortcut.png")
+    $screenshots += [pscustomobject]@{ Name = "global-shortcut"; File = "10-global-shortcut.png"; Width = $capture.Width; Height = $capture.Height }
+
     [pscustomobject]@{
         Runner = $env:RUNNER_NAME
         Machine = $env:COMPUTERNAME
@@ -132,6 +153,7 @@ try {
     } | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $OutputDir "manifest.json") -Encoding UTF8
 }
 finally {
+    $other.Dispose()
     if (-not $process.HasExited) {
         Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
     }

@@ -41,7 +41,9 @@ impl<T: Send + Sync + 'static> FuzzyIndex<T> {
         let injector = self.matcher.injector();
         for item in items {
             injector.push(item, |item, columns| {
-                columns[0] = key(item).into();
+                if let Some(column) = columns.first_mut() {
+                    *column = key(item).into();
+                }
             });
         }
         self.matcher.pattern.reparse(0, &query, CaseMatching::Ignore, Normalization::Smart, false);

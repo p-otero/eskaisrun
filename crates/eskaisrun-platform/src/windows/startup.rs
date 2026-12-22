@@ -4,7 +4,7 @@
 //! `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which Windows resolves
 //! for the current user only.
 
-use std::{mem::size_of, ptr::null_mut};
+use std::ptr::null_mut;
 
 use windows_sys::{
     Win32::{
@@ -18,6 +18,8 @@ use windows_sys::{
     w,
 };
 
+use super::wide;
+
 pub const STARTUP_VALUE_NAME: &str = "EskaisRun";
 pub const STARTUP_ARGUMENT: &str = "--startup";
 
@@ -30,6 +32,7 @@ impl RegKey {
     /// startup entry can exist yet.
     fn open(sam_desired: u32) -> Result<Option<Self>, String> {
         let mut key: HKEY = null_mut();
+        // SAFETY: the path is a null-terminated literal and `key` is a live local.
         let status = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -49,6 +52,8 @@ impl RegKey {
     fn create(sam_desired: u32) -> Result<Self, String> {
         let mut key: HKEY = null_mut();
         let mut disposition = 0_u32;
+        // SAFETY: the path is a null-terminated literal, the out pointers are live
+        // locals, and the optional class and security attributes may be null.
         let status = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -72,6 +77,7 @@ impl RegKey {
 
 impl Drop for RegKey {
     fn drop(&mut self) {
+        // SAFETY: this value owns the key and never uses it again.
         unsafe {
             let _ = RegCloseKey(self.0);
         }
@@ -121,6 +127,8 @@ fn read_startup_value(name: &str) -> Result<Option<String>, String> {
     let mut bytes = vec![0_u8; MAX_VALUE_BYTES];
     let mut byte_len = u32::try_from(bytes.len()).map_err(|error| error.to_string())?;
 
+    // SAFETY: `name` is null-terminated, and `byte_len` is the size of `bytes`, so
+    // Windows cannot write past the buffer.
     let status = unsafe {
         RegQueryValueExW(
             key.0,
@@ -134,7 +142,8 @@ fn read_startup_value(name: &str) -> Result<Option<String>, String> {
 
     match status {
         ERROR_SUCCESS if value_type == REG_SZ => {
-            let units: Vec<u16> = bytes[..byte_len as usize]
+            bytes.truncate(usize::try_from(byte_len).map_err(|error| error.to_string())?);
+            let units: Vec<u16> = bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -156,11 +165,13 @@ fn write_startup_value(name: &str, command: Option<&str>) -> Result<(), String> 
         Some(command) => {
             let data: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_len = u32::try_from(data.len() * size_of::<u16>())
-                .map_err(|_| "startup command is too long".to_owned())?;
+                .map_err(|error| format!("startup command is too long: {error}"))?;
+            // SAFETY: `name` is null-terminated and `byte_len` is the size of `data`.
             unsafe {
                 RegSetValueExW(key.0, name.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), byte_len)
             }
         }
+        // SAFETY: `name` is null-terminated and the key is open.
         None => unsafe { RegDeleteValueW(key.0, name.as_ptr()) },
     };
 
@@ -168,10 +179,6 @@ fn write_startup_value(name: &str, command: Option<&str>) -> Result<(), String> 
         ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
         other => Err(registry_error("startup registration update", other)),
     }
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn registry_error(operation: &str, status: WIN32_ERROR) -> String {

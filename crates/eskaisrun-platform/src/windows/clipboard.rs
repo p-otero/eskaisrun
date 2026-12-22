@@ -2,7 +2,6 @@
 
 use std::{
     ffi::c_void,
-    mem::size_of,
     ptr::{null, null_mut},
     sync::mpsc,
     thread::{self, JoinHandle},
@@ -39,7 +38,7 @@ use windows_sys::{
     w,
 };
 
-use super::last_os_error;
+use super::{address, last_os_error, pointer, wide};
 
 const LISTENER_SHUTDOWN: LPARAM = 1;
 const CF_DIB: u32 = 8;
@@ -93,54 +92,7 @@ impl ClipboardListener {
 
         let thread = thread::Builder::new()
             .name("eskaisrun-clipboard-listener".to_owned())
-            .spawn(move || unsafe {
-                let hwnd = CreateWindowExW(
-                    0,
-                    w!("STATIC"),
-                    w!("EskaisRunClipboardListener"),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    HWND_MESSAGE,
-                    null_mut(),
-                    null_mut(),
-                    null(),
-                );
-
-                if hwnd.is_null() {
-                    let _ = ready_tx.send(Err(last_os_error("CreateWindowExW")));
-                    return;
-                }
-
-                if AddClipboardFormatListener(hwnd) == 0 {
-                    let error = last_os_error("AddClipboardFormatListener");
-                    let _ = DestroyWindow(hwnd);
-                    let _ = ready_tx.send(Err(error));
-                    return;
-                }
-
-                let _ = ready_tx.send(Ok(hwnd as isize));
-
-                let mut message = MSG::default();
-                loop {
-                    let result =
-                        GetMessageW(&raw mut message, hwnd, WM_CLIPBOARDUPDATE, WM_CLIPBOARDUPDATE);
-                    if result <= 0 || message.lParam == LISTENER_SHUTDOWN {
-                        break;
-                    }
-
-                    match capture_clipboard() {
-                        Ok(Some(capture)) => handler(capture),
-                        Ok(None) => {}
-                        Err(error) => eprintln!("[clipboard] {error}"),
-                    }
-                }
-
-                let _ = RemoveClipboardFormatListener(hwnd);
-                let _ = DestroyWindow(hwnd);
-            })
+            .spawn(move || listen(&handler, &ready_tx))
             .map_err(|error| error.to_string())?;
 
         match ready_rx.recv() {
@@ -157,10 +109,69 @@ impl ClipboardListener {
     }
 }
 
+/// Body of the listener thread: report the window through `ready`, then every copy.
+fn listen(handler: &impl Fn(ClipboardCapture), ready: &mpsc::SyncSender<Result<isize, String>>) {
+    // SAFETY: the class and title are null-terminated literals; the rest may be null.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("EskaisRunClipboardListener"),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        let _ = ready.send(Err(last_os_error("CreateWindowExW")));
+        return;
+    }
+
+    // SAFETY: `hwnd` was created above by this thread.
+    if unsafe { AddClipboardFormatListener(hwnd) } == 0 {
+        let error = last_os_error("AddClipboardFormatListener");
+        // SAFETY: as above, and it is not used again.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        let _ = ready.send(Err(error));
+        return;
+    }
+
+    let _ = ready.send(Ok(address(hwnd)));
+
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: `message` is a live local and `hwnd` belongs to this thread.
+        let result =
+            unsafe { GetMessageW(&raw mut message, hwnd, WM_CLIPBOARDUPDATE, WM_CLIPBOARDUPDATE) };
+        if result <= 0 || message.lParam == LISTENER_SHUTDOWN {
+            break;
+        }
+
+        match capture_clipboard() {
+            Ok(Some(capture)) => handler(capture),
+            Ok(None) => {}
+            Err(error) => eprintln!("[clipboard] {error}"),
+        }
+    }
+
+    // SAFETY: `hwnd` belongs to this thread and is not used again.
+    unsafe {
+        let _ = RemoveClipboardFormatListener(hwnd);
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
 impl Drop for ClipboardListener {
     fn drop(&mut self) {
+        // SAFETY: posting to a window that is already gone only fails.
         unsafe {
-            let _ = PostMessageW(self.hwnd as HWND, WM_CLIPBOARDUPDATE, 0, LISTENER_SHUTDOWN);
+            let _ = PostMessageW(pointer(self.hwnd), WM_CLIPBOARDUPDATE, 0, LISTENER_SHUTDOWN);
         }
 
         if let Some(thread) = self.thread.take() {
@@ -194,7 +205,7 @@ fn capture_clipboard() -> Result<Option<ClipboardCapture>, String> {
 
     let allowed = may_record(|name| {
         let format = register_format(name);
-        if unsafe { IsClipboardFormatAvailable(format) } == 0 {
+        if !is_available(format) {
             return None;
         }
         let value = read_block(format, 4).ok().and_then(|bytes| <[u8; 4]>::try_from(bytes).ok());
@@ -226,16 +237,20 @@ fn capture_clipboard() -> Result<Option<ClipboardCapture>, String> {
 }
 
 fn is_available(format: u32) -> bool {
+    // SAFETY: it takes a plain number.
     unsafe { IsClipboardFormatAvailable(format) != 0 }
 }
 
 fn register_format(name: &str) -> u32 {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+    let name = wide(name);
+    // SAFETY: `name` is null-terminated and outlives the call.
+    unsafe { RegisterClipboardFormatW(name.as_ptr()) }
 }
 
 /// Copy at most `limit` bytes of a clipboard format. The clipboard must be open.
 fn read_block(format: u32, limit: usize) -> Result<Vec<u8>, String> {
+    // SAFETY: the clipboard is open, so the block stays valid while it is locked,
+    // and no more than its own size is read.
     unsafe {
         let handle = GetClipboardData(format);
         if handle.is_null() {
@@ -259,6 +274,7 @@ fn read_block(format: u32, limit: usize) -> Result<Vec<u8>, String> {
 /// Returns an error when Windows cannot replace the clipboard data.
 pub fn write_clipboard(content: ClipboardWrite<'_>) -> Result<(), String> {
     let _clipboard = ClipboardOpenGuard::open()?;
+    // SAFETY: the guard above holds the clipboard open.
     if unsafe { EmptyClipboard() } == 0 {
         return Err(last_os_error("EmptyClipboard"));
     }
@@ -279,6 +295,8 @@ pub fn write_clipboard(content: ClipboardWrite<'_>) -> Result<(), String> {
 
 /// Hand a copy of `bytes` to the open clipboard.
 fn set_block(format: u32, bytes: &[u8]) -> Result<(), String> {
+    // SAFETY: the block is as long as `bytes` and is written while locked. It is
+    // freed here only if the clipboard did not take ownership of it.
     unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
         if memory.is_null() {
@@ -308,6 +326,7 @@ impl ClipboardOpenGuard {
     /// Another application may hold the clipboard for a moment, so try a few times.
     fn open() -> Result<Self, String> {
         for attempt in 1.. {
+            // SAFETY: a null window means the current task owns the clipboard.
             if unsafe { OpenClipboard(null_mut()) } != 0 {
                 break;
             }
@@ -322,6 +341,7 @@ impl ClipboardOpenGuard {
 
 impl Drop for ClipboardOpenGuard {
     fn drop(&mut self) {
+        // SAFETY: this guard only exists while the clipboard is open.
         unsafe {
             let _ = CloseClipboard();
         }
@@ -330,13 +350,14 @@ impl Drop for ClipboardOpenGuard {
 
 /// Display name of the application that owns the clipboard, else the foreground one.
 fn source_application() -> Option<String> {
+    // SAFETY: it takes no arguments and null is handled.
     let mut window = unsafe { GetClipboardOwner() };
     if window.is_null() {
+        // SAFETY: as above.
         window = unsafe { GetForegroundWindow() };
     }
     let path = process_path(window)?;
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    file_description(&wide).or_else(|| {
+    file_description(&wide(&path)).or_else(|| {
         let name = path.rsplit('\\').next()?;
         Some(name.strip_suffix(".exe").unwrap_or(name).to_owned())
     })
@@ -346,6 +367,8 @@ fn process_path(window: HWND) -> Option<String> {
     if window.is_null() {
         return None;
     }
+    // SAFETY: the out pointers are live locals, `length` is the size of `buffer`,
+    // and the process handle is closed once.
     unsafe {
         let mut process_id = 0;
         GetWindowThreadProcessId(window, &raw mut process_id);
@@ -358,12 +381,16 @@ fn process_path(window: HWND) -> Option<String> {
         let found =
             QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &raw mut length) != 0;
         let _ = CloseHandle(process);
-        found.then(|| String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)]))
+        let path = buffer.get(..usize::try_from(length).ok()?)?;
+        found.then(|| String::from_utf16_lossy(path))
     }
 }
 
 /// `FileDescription` from a program's version resource, such as "Google Chrome".
 fn file_description(path: &[u16]) -> Option<String> {
+    // SAFETY: `path` is null-terminated and `data` is as long as Windows asked for.
+    // The values found point into `data`, which outlives them, with the lengths
+    // that `VerQueryValueW` reports, and are read without assuming alignment.
     unsafe {
         let size = GetFileVersionInfoSizeW(path.as_ptr(), null_mut());
         if size == 0 {
@@ -374,7 +401,7 @@ fn file_description(path: &[u16]) -> Option<String> {
             return None;
         }
         let query = |name: &str| -> Option<(*const c_void, usize)> {
-            let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let name = wide(name);
             let mut value: *mut c_void = null_mut();
             let mut length = 0_u32;
             let found = VerQueryValueW(
@@ -411,10 +438,12 @@ fn file_description(path: &[u16]) -> Option<String> {
 /// Returns an error when the application does not come to the front or Windows
 /// cannot synthesize the full paste key sequence.
 pub fn restore_foreground_and_paste(launcher: isize, target: isize) -> Result<(), String> {
-    let (launcher, target) = (launcher as HWND, target as HWND);
+    let (launcher, target): (HWND, HWND) = (pointer(launcher), pointer(target));
+    // SAFETY: it accepts any handle, stale ones included.
     if !wait_until(|| unsafe { IsWindowVisible(launcher) } == 0) {
         return Err("The launcher did not close in time".to_owned());
     }
+    // SAFETY: these calls accept any handle and only fail on a stale one.
     unsafe {
         // Restoring a maximized window would shrink it, so only undo a minimize.
         if IsIconic(target) != 0 {
@@ -422,6 +451,7 @@ pub fn restore_foreground_and_paste(launcher: isize, target: isize) -> Result<()
         }
         let _ = SetForegroundWindow(target);
     }
+    // SAFETY: it takes no arguments.
     if !wait_until(|| unsafe { GetForegroundWindow() } == target) {
         return Err("The previous application did not take focus".to_owned());
     }
@@ -448,6 +478,7 @@ fn send_ctrl_v() -> Result<(), String> {
         keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
 
+    // SAFETY: `inputs` is live and the count and size passed are its own.
     let sent = unsafe {
         SendInput(
             u32::try_from(inputs.len()).unwrap_or(u32::MAX),
@@ -459,7 +490,7 @@ fn send_ctrl_v() -> Result<(), String> {
     if usize::try_from(sent) == Ok(inputs.len()) { Ok(()) } else { Err(last_os_error("SendInput")) }
 }
 
-fn keyboard_input(key: u16, flags: u32) -> INPUT {
+const fn keyboard_input(key: u16, flags: u32) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {

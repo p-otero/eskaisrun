@@ -159,8 +159,6 @@ const fn kind_rank(kind: RootItemKind) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use eskaisrun_core::{RootItemKey, RootItemKind};
-
     use super::*;
 
     fn item(

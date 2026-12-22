@@ -1,0 +1,326 @@
+//! The thread that owns the clipboard history.
+
+use std::{fs, io::BufReader, sync::mpsc, thread};
+
+use eskaisrun_core::CommandId;
+use eskaisrun_platform::windows::clipboard::{
+    ClipboardCapture, ClipboardContent, ClipboardWrite, restore_foreground_and_paste,
+    write_clipboard,
+};
+use eskaisrun_providers::{
+    clipboard::{ClipboardEntry, ClipboardStore, CommandState, StoredCommandHotkey, epoch_millis},
+    clipboard_image::{decode_scaled, dib_to_png, png_size, png_to_dib},
+};
+use rune::Pixels;
+
+use super::{AppEvent, ClipPreview, EventSink, PREVIEW_TEXT_CHARS, text};
+
+const SNAPSHOT_LIMIT: usize = 10_000;
+
+#[derive(Debug)]
+pub(crate) enum WorkerCommand {
+    Ingest(ClipboardCapture),
+    TogglePin(i64),
+    MovePin { id: i64, up: bool },
+    SetLabel { id: i64, label: Option<String> },
+    Delete(i64),
+    ClearUnpinned,
+    Copy(i64),
+    Paste { id: i64, launcher: isize, target: isize },
+    LoadPreview { id: i64, bounds: (u32, u32) },
+    SaveCommandHotkey { command: CommandId, hotkey: Option<StoredCommandHotkey> },
+    SaveAlias { command: CommandId, alias: Option<String> },
+    RecordCommandUse(CommandId),
+}
+
+#[derive(Clone)]
+pub(crate) struct ClipboardWorker {
+    pub(super) sender: mpsc::Sender<WorkerCommand>,
+}
+
+impl ClipboardWorker {
+    fn send(&self, command: WorkerCommand) {
+        let _ = self.sender.send(command);
+    }
+
+    pub(crate) fn ingest(&self, capture: ClipboardCapture) {
+        self.send(WorkerCommand::Ingest(capture));
+    }
+
+    pub(crate) fn toggle_pin(&self, id: i64) {
+        self.send(WorkerCommand::TogglePin(id));
+    }
+
+    pub(crate) fn move_pin(&self, id: i64, up: bool) {
+        self.send(WorkerCommand::MovePin { id, up });
+    }
+
+    pub(crate) fn set_label(&self, id: i64, label: Option<String>) {
+        self.send(WorkerCommand::SetLabel { id, label });
+    }
+
+    pub(crate) fn delete(&self, id: i64) {
+        self.send(WorkerCommand::Delete(id));
+    }
+
+    pub(crate) fn clear_unpinned(&self) {
+        self.send(WorkerCommand::ClearUnpinned);
+    }
+
+    pub(crate) fn copy(&self, id: i64) {
+        self.send(WorkerCommand::Copy(id));
+    }
+
+    /// Copy the entry and paste it into `target` once the launcher window is hidden.
+    pub(crate) fn paste(&self, id: i64, launcher: isize, target: isize) {
+        self.send(WorkerCommand::Paste { id, launcher, target });
+    }
+
+    /// Load the full text or the image, scaled down to fit `bounds` pixels.
+    pub(crate) fn load_preview(&self, id: i64, bounds: (u32, u32)) {
+        self.send(WorkerCommand::LoadPreview { id, bounds });
+    }
+
+    pub(crate) fn save_command_hotkey(
+        &self,
+        command: CommandId,
+        hotkey: Option<StoredCommandHotkey>,
+    ) {
+        self.send(WorkerCommand::SaveCommandHotkey { command, hotkey });
+    }
+
+    pub(crate) fn save_alias(&self, command: CommandId, alias: Option<String>) {
+        self.send(WorkerCommand::SaveAlias { command, alias });
+    }
+
+    pub(crate) fn record_command_use(&self, command: CommandId) {
+        self.send(WorkerCommand::RecordCommandUse(command));
+    }
+}
+
+pub(crate) struct ClipboardStartup {
+    pub entries: Vec<ClipboardEntry>,
+    pub command_states: Vec<(CommandId, CommandState)>,
+    pub worker: ClipboardWorker,
+}
+
+pub(crate) fn start_clipboard_worker(ui_events: EventSink) -> Result<ClipboardStartup, String> {
+    let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<
+        Result<(Vec<ClipboardEntry>, Vec<(CommandId, CommandState)>), String>,
+    >(1);
+
+    thread::Builder::new()
+        .name("eskaisrun-clipboard-store".to_owned())
+        .spawn(move || {
+            let store = match ClipboardStore::open_default() {
+                Ok(store) => store,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error.to_string()));
+                    return;
+                }
+            };
+
+            let startup = store
+                .recent(SNAPSHOT_LIMIT)
+                .and_then(|entries| store.command_states().map(|states| (entries, states)))
+                .map_err(|error| error.to_string());
+
+            if ready_tx.send(startup).is_err() {
+                return;
+            }
+
+            while let Ok(command) = command_rx.recv() {
+                if let Err(error) = run_clipboard_command(&store, &ui_events, command) {
+                    ui_events.status(error);
+                }
+            }
+        })
+        .map_err(|error| error.to_string())?;
+
+    let (entries, command_states) = ready_rx.recv().map_err(|error| error.to_string())??;
+
+    Ok(ClipboardStartup { entries, command_states, worker: ClipboardWorker { sender: command_tx } })
+}
+
+fn run_clipboard_command(
+    store: &ClipboardStore,
+    ui_events: &EventSink,
+    command: WorkerCommand,
+) -> Result<(), String> {
+    match command {
+        WorkerCommand::Ingest(capture) => {
+            if !ingest(store, capture)? {
+                return Ok(());
+            }
+        }
+        WorkerCommand::TogglePin(id) => {
+            if store.toggle_pinned(id).map_err(text)?.is_none() {
+                return Err("Clipboard item no longer exists".to_owned());
+            }
+        }
+        WorkerCommand::MovePin { id, up } => {
+            if !store.move_pin(id, up).map_err(text)? {
+                return Ok(());
+            }
+        }
+        WorkerCommand::SetLabel { id, label } => {
+            store.set_label(id, label.as_deref()).map_err(text)?;
+        }
+        WorkerCommand::Delete(id) => {
+            store.delete(id).map_err(text)?;
+        }
+        WorkerCommand::ClearUnpinned => {
+            let count = store.clear_unpinned().map_err(text)?;
+            ui_events.status(format!("Deleted {count} unpinned items"));
+        }
+        WorkerCommand::Copy(id) => {
+            copy_entry(store, id)?;
+            ui_events.status("Copied");
+        }
+        WorkerCommand::Paste { id, launcher, target } => {
+            copy_entry(store, id)?;
+            restore_foreground_and_paste(launcher, target)
+                .map_err(|error| format!("Paste failed: {error}. It is on the clipboard"))?;
+        }
+        WorkerCommand::LoadPreview { id, bounds } => {
+            let preview = load_preview(store, id, bounds).unwrap_or_else(ClipPreview::Failed);
+            ui_events.send(AppEvent::ClipboardPreview { id, preview });
+            return Ok(());
+        }
+        WorkerCommand::SaveCommandHotkey { command, hotkey } => {
+            return match hotkey {
+                Some(hotkey) => store.save_command_hotkey(command, &hotkey),
+                None => store.clear_command_hotkey(command),
+            }
+            .map_err(text);
+        }
+        WorkerCommand::SaveAlias { command, alias } => {
+            store.save_command_alias(command, alias.as_deref()).map_err(text)?;
+            return publish_command_state(store, ui_events, command);
+        }
+        WorkerCommand::RecordCommandUse(command) => {
+            store.record_command_use(command, epoch_millis()).map_err(text)?;
+            return publish_command_state(store, ui_events, command);
+        }
+    }
+
+    let entries = store.recent(SNAPSHOT_LIMIT).map_err(text)?;
+    ui_events.send(AppEvent::ClipboardSnapshot(entries));
+    Ok(())
+}
+
+/// Store a copy. Returns whether the history changed.
+fn ingest(store: &ClipboardStore, capture: ClipboardCapture) -> Result<bool, String> {
+    let source = capture.source_app.as_deref();
+    let now = epoch_millis();
+    let (png, size) = match capture.content {
+        ClipboardContent::Text(copied) => {
+            return Ok(store.ingest_text(&copied, source, now).map_err(text)?.is_some());
+        }
+        ClipboardContent::Png(png) => {
+            let size = png_size(&png)?;
+            (png, size)
+        }
+        ClipboardContent::Dib(dib) => dib_to_png(&dib)?,
+    };
+    Ok(store.ingest_image(&png, size, source, now).map_err(text)?.is_some())
+}
+
+fn copy_entry(store: &ClipboardStore, id: i64) -> Result<(), String> {
+    let missing = || "Clipboard item no longer exists".to_owned();
+    let entry = store.entry(id).map_err(text)?.ok_or_else(missing)?;
+    if let Some(path) = store.image_path(&entry) {
+        let png = fs::read(path).map_err(text)?;
+        write_clipboard(ClipboardWrite::Image { png: &png, dib: &png_to_dib(&png)? })?;
+    } else {
+        let full = store.full_text(id).map_err(text)?.ok_or_else(missing)?;
+        write_clipboard(ClipboardWrite::Text(&full))?;
+    }
+    store.record_use(id, epoch_millis()).map_err(text)
+}
+
+fn load_preview(
+    store: &ClipboardStore,
+    id: i64,
+    bounds: (u32, u32),
+) -> Result<ClipPreview, String> {
+    let missing = || "This item no longer exists".to_owned();
+    let entry = store.entry(id).map_err(text)?.ok_or_else(missing)?;
+    if let Some(path) = store.image_path(&entry) {
+        let file = fs::File::open(path).map_err(text)?;
+        let image = decode_scaled(BufReader::new(file), bounds)?;
+        return Ok(ClipPreview::Image(Pixels::from_rgba(image.width, image.height, image.pixels)));
+    }
+    let mut full = store.full_text(id).map_err(text)?.ok_or_else(missing)?;
+    if let Some((end, _)) = full.char_indices().nth(PREVIEW_TEXT_CHARS) {
+        full.truncate(end);
+        full.shrink_to_fit();
+    }
+    Ok(ClipPreview::Text(full))
+}
+
+fn publish_command_state(
+    store: &ClipboardStore,
+    ui_events: &EventSink,
+    command: CommandId,
+) -> Result<(), String> {
+    let state = store.command_state(command).map_err(text)?;
+    ui_events.send(AppEvent::CommandState { command, state });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::event_channel;
+
+    fn capture(text: &str) -> WorkerCommand {
+        WorkerCommand::Ingest(ClipboardCapture {
+            content: ClipboardContent::Text(text.to_owned()),
+            source_app: Some("Notepad".to_owned()),
+        })
+    }
+
+    #[test]
+    fn clipboard_commands_publish_the_new_history() -> Result<(), String> {
+        let store = ClipboardStore::open_in_memory().map_err(text)?;
+        let (sink, events) = event_channel();
+        let history = |command| -> Result<Vec<ClipboardEntry>, String> {
+            run_clipboard_command(&store, &sink, command)?;
+            match events.try_recv() {
+                Ok(AppEvent::ClipboardSnapshot(entries)) => Ok(entries),
+                other => Err(format!("expected a snapshot, got {other:?}")),
+            }
+        };
+
+        let id = history(capture("one"))?[0].id;
+        assert_eq!(history(capture("two"))?.len(), 2);
+        assert!(history(WorkerCommand::TogglePin(id))?[0].pinned);
+        let label = Some("First".to_owned());
+        let entries = history(WorkerCommand::SetLabel { id, label: label.clone() })?;
+        assert_eq!((entries[0].id, &entries[0].label), (id, &label));
+        assert_eq!(entries[0].source_app.as_deref(), Some("Notepad"));
+        assert_eq!(history(WorkerCommand::Delete(id))?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn previews_carry_the_start_of_long_texts() -> Result<(), String> {
+        let store = ClipboardStore::open_in_memory().map_err(text)?;
+        let long = "é".repeat(PREVIEW_TEXT_CHARS + 1);
+        let entry = store.ingest_text(&long, None, 1).map_err(text)?.ok_or("missing")?;
+        let (sink, events) = event_channel();
+        run_clipboard_command(
+            &store,
+            &sink,
+            WorkerCommand::LoadPreview { id: entry.id, bounds: (10, 10) },
+        )?;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(AppEvent::ClipboardPreview { preview: ClipPreview::Text(shown), .. })
+                if shown.chars().count() == PREVIEW_TEXT_CHARS
+        ));
+        Ok(())
+    }
+}

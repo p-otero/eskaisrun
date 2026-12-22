@@ -11,22 +11,22 @@ const TITLE_CHARS: usize = 120;
 
 /// Current time and time zone, read once per refresh.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Clock {
+pub(crate) struct Clock {
     pub now: i64,
     pub offset: i64,
 }
 
 impl Clock {
-    fn today_start(self) -> i64 {
+    const fn today_start(self) -> i64 {
         (self.now + self.offset).div_euclid(DAY) * DAY - self.offset
     }
 
-    pub fn section(self, entry: &ClipboardEntry) -> ClipSection {
+    pub(crate) const fn section(self, entry: &ClipboardEntry) -> ClipSection {
         ClipSection::of(entry.pinned, entry.last_used_at, self.today_start())
     }
 
     /// `14:05`, `Yesterday 14:05` or `2026-12-22 14:05` in local time.
-    pub fn describe(self, at: i64) -> String {
+    pub(crate) fn describe(self, at: i64) -> String {
         let local = at + self.offset;
         let minutes = local.rem_euclid(DAY) / MINUTE;
         let time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
@@ -57,20 +57,20 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// The first non-empty line of a text, short enough for a list row.
-pub fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("(blank)");
     line.chars().take(TITLE_CHARS).map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 /// List title of an entry without its label.
-pub fn clip_title(entry: &ClipboardEntry) -> String {
+pub(crate) fn clip_title(entry: &ClipboardEntry) -> String {
     entry.image.map_or_else(
         || one_line(&entry.text),
         |image| format!("Image {} × {}", image.width, image.height),
     )
 }
 
-pub fn byte_size(bytes: i64) -> String {
+pub(crate) fn byte_size(bytes: i64) -> String {
     let tenths = |unit: i64| (bytes * 10 + unit / 2) / unit;
     let show = |tenths: i64, name: &str| format!("{}.{} {name}", tenths / 10, tenths % 10);
     match bytes {
@@ -81,12 +81,12 @@ pub fn byte_size(bytes: i64) -> String {
 }
 
 /// `1 word`, `2 words`.
-pub fn count(amount: i64, noun: &str) -> String {
+pub(crate) fn count(amount: i64, noun: &str) -> String {
     if amount == 1 { format!("1 {noun}") } else { format!("{amount} {noun}s") }
 }
 
 /// Uppercase initial used while an application icon loads.
-pub fn fallback_glyph(title: &str) -> String {
+pub(crate) fn fallback_glyph(title: &str) -> String {
     title.trim().chars().next().map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect())
 }
 
@@ -94,7 +94,7 @@ pub fn fallback_glyph(title: &str) -> String {
 ///
 /// Needs at least one modifier. `typed` is what the key types on the current layout,
 /// so `Ctrl+Ñ` is stored as `control+Semicolon` and shown as the user knows it.
-pub fn shortcut_from_key(
+pub(crate) fn shortcut_from_key(
     key: PhysicalKeyCode,
     typed: Option<char>,
     mods: Mods,

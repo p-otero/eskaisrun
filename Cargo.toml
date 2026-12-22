@@ -18,14 +18,80 @@ rust-version = "1.99.1"
 rune = { git = "https://github.com/anomalyco/rune", version = "0.0.1", rev = "f5f251b11d4e70efc586fea23a41bd6eccf3bca8", default-features = false, features = ["cpu-boot", "text-edit", "text-full", "icons", "virtual-list", "png", "accessibility", "partial-damage", "retained-paint"] }
 
 [workspace.lints.rust]
-unsafe_code = "deny"
+unsafe_code = "deny" # Only eskaisrun-platform lifts it.
+unsafe_op_in_unsafe_fn = "deny"
+elided_lifetimes_in_paths = "warn"
+non_ascii_idents = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+single_use_lifetimes = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
 
+# Warnings fail CI, which runs Clippy with `-D warnings`.
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
-unwrap_used = "deny"
+nursery = { level = "warn", priority = -1 }
+# Asks for closures where `if let` reads better.
+option_if_let_else = "allow"
+# Contradicts rustc's `unreachable_pub`.
+redundant_pub_crate = "allow"
+
+# The release profile aborts on panic, so any of these would close the launcher.
 expect_used = "deny"
+get_unwrap = "deny"
+indexing_slicing = "deny"
 panic = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_in_result = "deny"
+unwrap_used = "deny"
+
+# Unsafe code explains why it is sound, and an exception explains why it exists.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+
+# Errors and resources are not lost silently.
+as_conversions = "deny"
+exit = "deny"
+infinite_loop = "deny"
+map_err_ignore = "deny"
+mem_forget = "deny"
+unused_result_ok = "deny"
+wildcard_enum_match_arm = "deny"
+
+# Size and structure. Limits are in clippy.toml.
+cognitive_complexity = "warn"
+error_impl_error = "warn"
+excessive_nesting = "warn"
+iter_over_hash_type = "warn"
+same_name_method = "warn"
+mod_module_files = "warn"
+tests_outside_test_module = "warn"
+
+# Leftovers and clarity.
+clone_on_ref_ptr = "warn"
+create_dir = "warn"
+dbg_macro = "deny"
+empty_drop = "warn"
+if_then_some_else_none = "warn"
+lossy_float_literal = "warn"
+print_stdout = "deny" # Logs go to stderr.
+rc_buffer = "warn"
+redundant_type_annotations = "warn"
+renamed_function_params = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+return_and_then = "warn"
+str_to_string = "warn"
+unneeded_field_pattern = "warn"
+verbose_file_reads = "warn"
 
 [profile.release]
 lto = "thin"

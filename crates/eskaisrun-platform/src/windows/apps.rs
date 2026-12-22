@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-
 //! Windows Shell application discovery, activation and icon extraction.
 //!
 //! Discovery walks the Shell `AppsFolder` namespace, which is the same source Explorer uses.
@@ -9,7 +7,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    mem::size_of,
     path::{Path, PathBuf},
     ptr,
 };
@@ -258,10 +255,13 @@ fn enumerate_shell_applications() -> Result<Vec<ShellApplication>, String> {
     let keys = PropertyKeys::resolve()?;
     let shortcuts = ShortcutIndex::load();
 
+    // SAFETY: COM is initialized by the caller's apartment and the identifier is a
+    // static.
     let folder: IShellItem = unsafe {
         SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
             .map_err(|error| format!("AppsFolder is unavailable: {error}"))?
     };
+    // SAFETY: `folder` is a live COM object of this apartment.
     let enumerator: IEnumShellItems = unsafe { folder.BindToHandler(None, &BHID_EnumItems) }
         .map_err(|error| format!("Windows applications cannot be enumerated: {error}"))?;
 
@@ -270,6 +270,7 @@ fn enumerate_shell_applications() -> Result<Vec<ShellApplication>, String> {
     loop {
         let mut batch: Vec<Option<IShellItem>> = (0..MAX_ENUMERATION_BATCH).map(|_| None).collect();
         let mut fetched = 0_u32;
+        // SAFETY: `batch` and `fetched` are live locals and the slice carries its length.
         unsafe { enumerator.Next(&mut batch, Some(&raw mut fetched)) }
             .map_err(|error| format!("Windows application enumeration failed: {error}"))?;
         if fetched == 0 {
@@ -294,6 +295,7 @@ fn describe_application(
     keys: &PropertyKeys,
     shortcuts: &ShortcutIndex,
 ) -> Result<Option<ShellApplication>, String> {
+    // SAFETY: `item` is a live COM object of this apartment.
     let name = match unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) } {
         Ok(display_name) => pwstr_to_string(display_name).unwrap_or_default(),
         Err(_) => String::new(),
@@ -310,10 +312,10 @@ fn describe_application(
     let kind = classify_application(aumid.as_deref(), executable_path.as_deref());
     let shortcut =
         shortcuts.lookup(aumid.as_deref(), executable_path.as_deref(), Some(&name), kind);
-    let arguments = keys
-        .arguments
-        .and_then(|key| string_property(&item2, &key))
-        .or_else(|| shortcut.and_then(|shortcut| shortcut.arguments.clone()));
+    let arguments = keys.arguments.and_then(|key| string_property(&item2, &key)).or_else(|| {
+        let shortcut = shortcut?;
+        shortcut.arguments.clone()
+    });
     let working_directory = shortcut.and_then(|shortcut| shortcut.working_directory.clone());
 
     let (item_id, target) = match (&aumid, &executable_path) {
@@ -495,6 +497,7 @@ fn identical_metadata<'a>(
 }
 
 fn known_folder_path(folder: &windows::core::GUID) -> Option<PathBuf> {
+    // SAFETY: `folder` is a valid identifier; the string returned is freed below.
     let path = unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None) }.ok()?;
     let path = pwstr_to_string(path)?;
     Some(PathBuf::from(path))
@@ -524,21 +527,26 @@ fn shortcut_files(root: &Path) -> Vec<PathBuf> {
 
 fn read_shortcut(path: &Path) -> Option<ShortcutMetadata> {
     let name = path.file_stem().and_then(|stem| stem.to_str())?.to_owned();
+    // SAFETY: COM is initialized by the caller's apartment.
     let link: IShellLinkW = unsafe {
         CoCreateInstance(&ShellLink, None::<&windows::core::IUnknown>, CLSCTX_INPROC_SERVER).ok()?
     };
     let persist: IPersistFile = link.cast().ok()?;
+    // SAFETY: `persist` is live and the path outlives the call.
     unsafe { persist.Load(&HSTRING::from(path.as_os_str()), STGM_READ) }.ok()?;
 
     let mut target = vec![0u16; 1024];
+    // SAFETY: the buffer carries its length and the find data may be null.
     let target = unsafe { link.GetPath(&mut target, ptr::null_mut(), 0) }
         .ok()
         .and_then(|()| wide_buffer_to_string(&target));
     let mut arguments = vec![0u16; 1024];
+    // SAFETY: the buffer carries its length.
     let arguments = unsafe { link.GetArguments(&mut arguments) }
         .ok()
         .and_then(|()| wide_buffer_to_string(&arguments));
     let mut working_directory = vec![0u16; 1024];
+    // SAFETY: the buffer carries its length.
     let working_directory = unsafe { link.GetWorkingDirectory(&mut working_directory) }
         .ok()
         .and_then(|()| wide_buffer_to_string(&working_directory));
@@ -548,7 +556,7 @@ fn read_shortcut(path: &Path) -> Option<ShortcutMetadata> {
 
 fn wide_buffer_to_string(buffer: &[u16]) -> Option<String> {
     let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
-    let text = String::from_utf16(&buffer[..end]).ok()?;
+    let text = String::from_utf16(buffer.get(..end)?).ok()?;
     (!text.is_empty()).then_some(text)
 }
 
@@ -556,9 +564,11 @@ fn extract_icon_png(item: &IShellItem) -> Result<Vec<u8>, String> {
     let factory: IShellItemImageFactory =
         item.cast().map_err(|error| format!("Shell item has no icon factory: {error}"))?;
     let size = SIZE { cx: ICON_SIZE, cy: ICON_SIZE };
+    // SAFETY: `factory` is a live COM object of this apartment.
     let bitmap = unsafe { factory.GetImage(size, SIIGBF_ICONONLY) }
         .map_err(|error| format!("Shell icon extraction failed: {error}"))?;
     let png = encode_png(bitmap);
+    // SAFETY: `GetImage` gave us the bitmap and nothing uses it any more.
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::DeleteObject(HGDIOBJ(bitmap.0));
     }
@@ -566,6 +576,8 @@ fn extract_icon_png(item: &IShellItem) -> Result<Vec<u8>, String> {
 }
 
 fn encode_png(bitmap: HBITMAP) -> Result<Vec<u8>, String> {
+    // SAFETY: COM is initialized by the caller's apartment, every interface used is
+    // live, the optional pointers may be null and `bitmap` outlives the call.
     unsafe {
         let stream = SHCreateMemStream(None).ok_or("Windows cannot create an icon stream")?;
         let factory: IWICImagingFactory = CoCreateInstance(
@@ -617,6 +629,7 @@ fn encode_png(bitmap: HBITMAP) -> Result<Vec<u8>, String> {
 }
 
 fn read_stream(stream: &IStream) -> Result<Vec<u8>, String> {
+    // SAFETY: `stream` is live and the new position is not requested.
     unsafe {
         stream
             .Seek(0, STREAM_SEEK_SET, None)
@@ -627,15 +640,17 @@ fn read_stream(stream: &IStream) -> Result<Vec<u8>, String> {
     let mut buffer = [0_u8; 8192];
     loop {
         let mut read = 0_u32;
+        // SAFETY: the length passed is the size of `buffer`, and `read` is a live local.
         let result = unsafe {
             stream.Read(buffer.as_mut_ptr().cast::<core::ffi::c_void>(), 8192, Some(&raw mut read))
         };
         if result.is_err() || read == 0 {
             break;
         }
-        let count = usize::try_from(read).unwrap_or(buffer.len()).min(buffer.len());
-        bytes.extend_from_slice(&buffer[..count]);
-        if count < buffer.len() {
+        let filled = usize::try_from(read).ok().and_then(|count| buffer.get(..count));
+        let filled = filled.unwrap_or(&buffer);
+        bytes.extend_from_slice(filled);
+        if filled.len() < buffer.len() {
             break;
         }
     }
@@ -655,18 +670,22 @@ fn shell_execute(
     let verb = verb.map(HSTRING::from);
     let directory = directory.map(HSTRING::from);
 
-    let mut info: SHELLEXECUTEINFOW = unsafe { core::mem::zeroed() };
-    info.cbSize = u32::try_from(size_of::<SHELLEXECUTEINFOW>())
-        .map_err(|_| "Shell execute structure is too large".to_owned())?;
-    info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
-    info.lpVerb = verb.as_ref().map_or(PCWSTR::null(), |verb| PCWSTR(verb.as_ptr()));
-    info.lpFile = PCWSTR(file.as_ptr());
-    info.lpParameters =
-        parameters.as_ref().map_or(PCWSTR::null(), |parameters| PCWSTR(parameters.as_ptr()));
-    info.lpDirectory =
-        directory.as_ref().map_or(PCWSTR::null(), |directory| PCWSTR(directory.as_ptr()));
-    info.nShow = SW_SHOWNORMAL.0;
+    let optional =
+        |text: &Option<HSTRING>| text.as_ref().map_or(PCWSTR::null(), |text| PCWSTR(text.as_ptr()));
 
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>())
+            .map_err(|error| format!("Shell execute structure is too large: {error}"))?,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpVerb: optional(&verb),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: optional(&parameters),
+        lpDirectory: optional(&directory),
+        nShow: SW_SHOWNORMAL.0,
+        ..SHELLEXECUTEINFOW::default()
+    };
+
+    // SAFETY: `cbSize` is set and every string in `info` is alive and null-terminated.
     unsafe { ShellExecuteExW(&raw mut info) }
         .map_err(|error| format!("Application activation failed: {error}"))
 }
@@ -678,11 +697,13 @@ fn property_key(name: &str) -> Result<PROPERTYKEY, String> {
 fn property_key_optional(name: &str) -> Option<PROPERTYKEY> {
     let wide = HSTRING::from(name);
     let mut key = PROPERTYKEY::default();
+    // SAFETY: `wide` is null-terminated and `key` is a live local.
     unsafe { PSGetPropertyKeyFromName(PCWSTR(wide.as_ptr()), &raw mut key) }.ok()?;
     Some(key)
 }
 
 fn string_property(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
+    // SAFETY: `item` and `key` are live; the string returned is freed below.
     let value: WinResult<PWSTR> = unsafe { item.GetString(key) };
     value.ok().and_then(pwstr_to_string)
 }
@@ -691,7 +712,9 @@ fn pwstr_to_string(value: PWSTR) -> Option<String> {
     if value.is_null() {
         return None;
     }
+    // SAFETY: Windows returned a null-terminated string and null is excluded above.
     let text = unsafe { value.to_string() }.ok();
+    // SAFETY: the caller owns the string, and it was copied above.
     unsafe { CoTaskMemFree(Some(value.as_ptr().cast::<core::ffi::c_void>())) };
     text.filter(|text| !text.is_empty())
 }
@@ -727,6 +750,7 @@ struct ComApartment {
 
 impl ComApartment {
     fn enter() -> Result<Self, String> {
+        // SAFETY: it only affects this thread, and a success is balanced on drop.
         let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if result.is_err() {
             if result == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
@@ -741,6 +765,7 @@ impl ComApartment {
 impl Drop for ComApartment {
     fn drop(&mut self) {
         if self.uninitialize {
+            // SAFETY: it balances the successful `CoInitializeEx` of this value.
             unsafe { CoUninitialize() }
         }
     }
@@ -864,6 +889,7 @@ mod tests {
                 .map_err(|error| error.to_string())?
                 .as_nanos()
         ));
+        // SAFETY: `_apartment` keeps COM initialized and every string outlives its call.
         unsafe {
             let link: IShellLinkW = CoCreateInstance(
                 &ShellLink,

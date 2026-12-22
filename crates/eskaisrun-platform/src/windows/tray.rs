@@ -5,7 +5,6 @@
 //! loop, so Open, Start with Windows and Quit stay event-driven.
 
 use std::{
-    mem::size_of,
     ptr::{null, null_mut},
     sync::mpsc,
     thread::{self, JoinHandle},
@@ -35,7 +34,11 @@ use windows_sys::{
     w,
 };
 
-use super::startup::{is_startup_enabled, set_startup_enabled};
+use super::{
+    address, last_os_error, pointer,
+    startup::{is_startup_enabled, set_startup_enabled},
+    wide,
+};
 
 const TRAY_CLASS_NAME: &str = "EskaisRunTrayWindow";
 const TRAY_ICON_ID: u32 = 1;
@@ -91,8 +94,9 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
+        // SAFETY: posting to a window that is already gone only fails.
         unsafe {
-            let _ = PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+            let _ = PostMessageW(pointer(self.hwnd), WM_CLOSE, 0, 0);
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -105,6 +109,7 @@ where
     F: Fn() + Send + 'static,
     G: Fn() + Send + 'static,
 {
+    // SAFETY: null asks for this executable, which is always loaded.
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let class_name = wide(TRAY_CLASS_NAME);
     let class = WNDCLASSW {
@@ -114,6 +119,7 @@ where
         ..WNDCLASSW::default()
     };
 
+    // SAFETY: `class` and the name it points to are live locals.
     if unsafe { RegisterClassW(&raw const class) } == 0 {
         let _ = ready.send(Err(last_os_error("RegisterClassW")));
         return;
@@ -125,6 +131,8 @@ where
     }));
 
     let title = wide("EskaisRun");
+    // SAFETY: both strings are null-terminated, and `state` stays allocated until
+    // the window is destroyed.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -143,6 +151,7 @@ where
     };
 
     if hwnd.is_null() {
+        // SAFETY: there is no window, so `state` has no other user.
         unsafe {
             drop(Box::from_raw(state));
             let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
@@ -151,6 +160,7 @@ where
         return;
     }
 
+    // SAFETY: the identifier names a resource; a missing one returns null.
     let icon = unsafe {
         LoadImageW(hinstance, TRAY_ICON_RESOURCE_ID, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED)
     };
@@ -166,26 +176,32 @@ where
     };
     copy_tip(&mut data.szTip, "EskaisRun");
 
+    // SAFETY: `data` is live and `cbSize` is its size.
     if unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) } == 0 {
+        // SAFETY: the window goes first, so nothing can reach `state` once it is freed.
         unsafe {
-            drop(Box::from_raw(state));
             let _ = DestroyWindow(hwnd);
             let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+            drop(Box::from_raw(state));
         }
         let _ = ready.send(Err("Shell_NotifyIconW(NIM_ADD) failed".to_owned()));
         return;
     }
 
-    let _ = ready.send(Ok(hwnd as isize));
+    let _ = ready.send(Ok(address(hwnd)));
 
     let mut message = MSG::default();
+    // SAFETY: `message` is a live local.
     while unsafe { GetMessageW(&raw mut message, null_mut(), 0, 0) } > 0 {
+        // SAFETY: `message` was filled in by `GetMessageW`.
         unsafe {
             let _ = TranslateMessage(&raw const message);
             DispatchMessageW(&raw const message);
         }
     }
 
+    // SAFETY: the loop has ended and the window goes first, so nothing can reach
+    // `state` once it is freed.
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &raw const data);
         let _ = DestroyWindow(hwnd);
@@ -201,29 +217,37 @@ unsafe extern "system" fn tray_window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == WM_NCCREATE {
-        let create = lparam as *const CREATESTRUCTW;
+        let create = pointer::<CREATESTRUCTW>(lparam);
+        // SAFETY: Windows passes a valid `CREATESTRUCTW` with this message.
         let state = unsafe { (*create).lpCreateParams };
+        // SAFETY: `hwnd` is the window being created and the slot is free for us.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, address(state));
         }
+        // SAFETY: the arguments are the ones Windows gave us.
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
 
-    let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
+    // SAFETY: it only reads the slot written on `WM_NCCREATE`, zero before that.
+    let state = pointer::<TrayState>(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) });
     match message {
         WM_CLOSE => {
+            // SAFETY: `hwnd` is this window and this is the thread that owns it.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
             0
         }
         WM_DESTROY => {
+            // SAFETY: it only posts to this thread's queue.
             unsafe {
                 PostQuitMessage(0);
             }
             0
         }
         TRAY_CALLBACK_MESSAGE => {
+            // SAFETY: the slot is null or the `TrayState` that `run_tray` keeps until the
+            // window is destroyed, and nobody mutates it.
             if let Some(state) = unsafe { state.as_ref() } {
                 let event = u32::try_from(lparam).unwrap_or(0) & 0xFFFF;
                 match event {
@@ -234,11 +258,13 @@ unsafe extern "system" fn tray_window_proc(
             }
             0
         }
+        // SAFETY: the arguments are the ones Windows gave us.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
 fn show_context_menu(hwnd: HWND, state: &TrayState) {
+    // SAFETY: it takes no arguments and null is handled.
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return;
@@ -246,6 +272,7 @@ fn show_context_menu(hwnd: HWND, state: &TrayState) {
 
     let startup_enabled = is_startup_enabled().unwrap_or(false);
     let startup_flags = if startup_enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
+    // SAFETY: `menu` is live and the labels are null-terminated literals.
     unsafe {
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open EskaisRun"));
         let _ = AppendMenuW(menu, startup_flags, MENU_START_WITH_WINDOWS, w!("Start with Windows"));
@@ -254,10 +281,12 @@ fn show_context_menu(hwnd: HWND, state: &TrayState) {
     }
 
     let mut cursor = POINT::default();
+    // SAFETY: `cursor` is a live local and `hwnd` belongs to this thread.
     unsafe {
         let _ = GetCursorPos(&raw mut cursor);
         let _ = SetForegroundWindow(hwnd);
     }
+    // SAFETY: `menu` and `hwnd` are live and belong to this thread.
     let command = unsafe {
         TrackPopupMenu(
             menu,
@@ -269,6 +298,7 @@ fn show_context_menu(hwnd: HWND, state: &TrayState) {
             null(),
         )
     };
+    // SAFETY: `menu` was created above and is not used again.
     unsafe {
         let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
         let _ = DestroyMenu(menu);
@@ -291,17 +321,11 @@ fn run_menu_command(command: usize, state: &TrayState) {
 }
 
 fn copy_tip(buffer: &mut [u16; 128], tip: &str) {
-    let encoded: Vec<u16> = tip.encode_utf16().chain(std::iter::once(0)).collect();
-    let length = encoded.len().min(buffer.len());
-    buffer[..length].copy_from_slice(&encoded[..length]);
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn last_os_error(operation: &str) -> String {
-    format!("{operation} failed: {}", std::io::Error::last_os_error())
+    // The last unit stays zero, so a long tip is cut and still terminated.
+    let room = buffer.len() - 1;
+    for (slot, unit) in buffer.iter_mut().zip(tip.encode_utf16().take(room)) {
+        *slot = unit;
+    }
 }
 
 #[cfg(test)]

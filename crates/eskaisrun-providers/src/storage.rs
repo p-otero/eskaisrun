@@ -2,16 +2,18 @@
 
 use std::{env, path::PathBuf};
 
-/// # Errors
-/// Returns an error when LOCALAPPDATA is unavailable.
-pub fn default_database_path() -> Result<PathBuf, String> {
-    let root = env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not available")?;
-    Ok(PathBuf::from(root).join("EskaisRun").join("eskaisrun.db"))
+/// `None` when LOCALAPPDATA is unavailable.
+#[must_use]
+pub fn default_database_path() -> Option<PathBuf> {
+    Some(data_directory()?.join("eskaisrun.db"))
 }
 
-/// # Errors
-/// Returns an error when LOCALAPPDATA is unavailable.
-pub fn default_icon_cache_dir() -> Result<PathBuf, String> {
-    let root = env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not available")?;
-    Ok(PathBuf::from(root).join("EskaisRun").join("icons"))
+/// `None` when LOCALAPPDATA is unavailable.
+#[must_use]
+pub fn default_icon_cache_dir() -> Option<PathBuf> {
+    Some(data_directory()?.join("icons"))
+}
+
+fn data_directory() -> Option<PathBuf> {
+    Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("EskaisRun"))
 }

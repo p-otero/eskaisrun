@@ -20,9 +20,9 @@ fn main() {
 /// `0,2,0,0` and any pre-release suffix is dropped.
 fn numeric_version(version: &str) -> String {
     let mut parts = [0_u16; 4];
-    for (index, part) in version.split('.').take(parts.len()).enumerate() {
+    for (number, part) in parts.iter_mut().zip(version.split('.')) {
         let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-        parts[index] = digits.parse().unwrap_or(0);
+        *number = digits.parse().unwrap_or(0);
     }
-    format!("{},{},{},{}", parts[0], parts[1], parts[2], parts[3])
+    parts.map(|number| number.to_string()).join(",")
 }

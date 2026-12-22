@@ -181,7 +181,7 @@ fn is_link(text: &str) -> bool {
     if text.contains(char::is_whitespace) {
         return false;
     }
-    let lower: String = text.chars().take(8).collect::<String>().to_ascii_lowercase();
+    let lower = text.chars().take(8).collect::<String>().to_ascii_lowercase();
     ["https://", "http://", "ftp://", "mailto:"]
         .iter()
         .any(|scheme| lower.starts_with(scheme) && text.len() > scheme.len())
@@ -196,8 +196,8 @@ pub fn parse_color(text: &str) -> Option<[u8; 3]> {
         if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-        let nibble = |index: usize| u8::from_str_radix(&hex[index..=index], 16).ok();
-        let byte = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16).ok();
+        let nibble = |index: usize| u8::from_str_radix(hex.get(index..=index)?, 16).ok();
+        let byte = |index: usize| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok();
         return match hex.len() {
             3 | 4 => Some([nibble(0)? * 17, nibble(1)? * 17, nibble(2)? * 17]),
             6 | 8 => Some([byte(0)?, byte(2)?, byte(4)?]),

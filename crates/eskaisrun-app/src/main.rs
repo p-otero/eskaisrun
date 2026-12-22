@@ -29,7 +29,8 @@ use rune::{
     raw_window_handle::RawWindowHandle,
 };
 use runtime::{
-    EventSink, PlatformRuntime, UiRuntime, start_applications_worker, start_clipboard_worker,
+    EventSink, PlatformRuntime, PlatformStartup, UiRuntime, start_applications_worker,
+    start_clipboard_worker,
 };
 
 fn requested_hotkey_binding() -> Option<LauncherHotkeyBinding> {
@@ -75,15 +76,15 @@ fn start_launcher(
         .map_err(|error| format!("failed to initialize Clipboard History: {error}"))?;
     let applications = start_applications_worker(ui_events.clone())
         .map_err(|error| format!("failed to initialize the application index: {error}"))?;
-    let platform = PlatformRuntime::start(
-        clipboard.worker.clone(),
-        applications.worker.clone(),
-        ui_events.clone(),
-        Arc::clone(native_hwnd),
-        requested_hotkey_binding(),
-        &clipboard.command_states,
-        &applications.hotkeys,
-    )
+    let platform = PlatformRuntime::start(PlatformStartup {
+        worker: clipboard.worker.clone(),
+        applications: applications.worker.clone(),
+        ui_events: ui_events.clone(),
+        native_hwnd: Arc::clone(native_hwnd),
+        launcher_binding: requested_hotkey_binding(),
+        command_states: &clipboard.command_states,
+        application_hotkeys: &applications.hotkeys,
+    })
     .map_err(|error| format!("failed to initialize Windows runtime: {error}"))?;
 
     let search_window = window.clone();
@@ -102,6 +103,7 @@ fn start_launcher(
     Ok(launcher)
 }
 
+#[expect(clippy::unreachable, reason = "`App::init` always replaces the initial state")]
 fn app_spec() -> AppSpec<Launcher> {
     AppSpec {
         fonts: view::FONTS,

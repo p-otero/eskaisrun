@@ -2,7 +2,7 @@ use std::sync::{LazyLock, mpsc::Receiver};
 
 use eskaisrun_core::clipboard::ClipKind;
 use eskaisrun_providers::clipboard::ClipboardImage;
-use rune::{App, Env, Mods, Runtime};
+use rune::{App, Env, Mods, Pixels, Runtime};
 
 use super::*;
 use crate::{
@@ -171,7 +171,7 @@ fn the_clipboard_opens_from_root_search_and_escape_goes_back() {
     // The visible application asked for its icon.
     assert!(matches!(
         harness.applications.try_recv(),
-        Ok(ApplicationCommand::RequestIcons(requests)) if requests[0].item_id == "editor"
+        Ok(ApplicationCommand::RequestIcons(requests)) if requests[0] == "editor"
     ));
 
     let index = harness

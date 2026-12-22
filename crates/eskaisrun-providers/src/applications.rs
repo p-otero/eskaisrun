@@ -193,7 +193,7 @@ impl ApplicationStore {
     /// # Errors
     /// Returns an error when LOCALAPPDATA or SQLite cannot be initialized.
     pub fn open_default() -> Result<Self, ApplicationStoreError> {
-        Self::open(default_database_path().map_err(|_| ApplicationStoreError::MissingLocalAppData)?)
+        Self::open(default_database_path().ok_or(ApplicationStoreError::MissingLocalAppData)?)
     }
 
     /// # Errors
@@ -272,82 +272,10 @@ impl ApplicationStore {
         let mut outcome = RefreshOutcome { duplicates_ignored, ..RefreshOutcome::default() };
 
         for application in &unique {
-            let existing = transaction
-                .query_row(
-                    "SELECT name, subtitle, packaging, launch_target, launch_is_aumid,
-                            executable_path, arguments, working_directory
-                     FROM applications WHERE item_id = ?1",
-                    params![application.item_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, bool>(4)?,
-                            row.get::<_, Option<String>>(5)?,
-                            row.get::<_, Option<String>>(6)?,
-                            row.get::<_, Option<String>>(7)?,
-                        ))
-                    },
-                )
-                .optional()?;
-
-            let unchanged = existing.as_ref().is_some_and(
-                |(name, subtitle, packaging, target, is_aumid, path, arguments, directory)| {
-                    name == &application.name
-                        && subtitle == &application.subtitle
-                        && packaging == application.packaging.as_str()
-                        && target == &application.launch_target
-                        && *is_aumid == application.launch_is_aumid
-                        && path == &application.executable_path
-                        && arguments == &application.arguments
-                        && directory == &application.working_directory
-                },
-            );
-
-            if existing.is_some() {
-                if unchanged {
-                    continue;
-                }
-                transaction.execute(
-                    "UPDATE applications
-                     SET name = ?2, subtitle = ?3, packaging = ?4, launch_target = ?5,
-                         launch_is_aumid = ?6, executable_path = ?7, arguments = ?8,
-                         working_directory = ?9
-                     WHERE item_id = ?1",
-                    params![
-                        application.item_id,
-                        application.name,
-                        application.subtitle,
-                        application.packaging.as_str(),
-                        application.launch_target,
-                        application.launch_is_aumid,
-                        application.executable_path,
-                        application.arguments,
-                        application.working_directory,
-                    ],
-                )?;
-                outcome.updated += 1;
-            } else {
-                transaction.execute(
-                    "INSERT INTO applications
-                     (item_id, name, subtitle, packaging, launch_target, launch_is_aumid,
-                      executable_path, arguments, working_directory)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        application.item_id,
-                        application.name,
-                        application.subtitle,
-                        application.packaging.as_str(),
-                        application.launch_target,
-                        application.launch_is_aumid,
-                        application.executable_path,
-                        application.arguments,
-                        application.working_directory,
-                    ],
-                )?;
-                outcome.added += 1;
+            match store_application(&transaction, application)? {
+                Stored::Added => outcome.added += 1,
+                Stored::Updated => outcome.updated += 1,
+                Stored::Unchanged => {}
             }
         }
 
@@ -633,10 +561,62 @@ fn map_entry(row: &Row<'_>) -> rusqlite::Result<ApplicationEntry> {
     })
 }
 
+enum Stored {
+    Added,
+    Updated,
+    Unchanged,
+}
+
+/// Insert or update one discovered application, leaving its alias, hotkey and use alone.
+fn store_application(
+    connection: &Connection,
+    application: &DiscoveredApplication,
+) -> Result<Stored, rusqlite::Error> {
+    let packaging = application.packaging.as_str();
+    let values = params![
+        application.item_id,
+        application.name,
+        application.subtitle,
+        packaging,
+        application.launch_target,
+        application.launch_is_aumid,
+        application.executable_path,
+        application.arguments,
+        application.working_directory,
+    ];
+    let unchanged = connection
+        .query_row(
+            "SELECT name IS ?2 AND subtitle IS ?3 AND packaging IS ?4 AND launch_target IS ?5
+                    AND launch_is_aumid IS ?6 AND executable_path IS ?7 AND arguments IS ?8
+                    AND working_directory IS ?9
+             FROM applications WHERE item_id = ?1",
+            values,
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    if unchanged == Some(true) {
+        return Ok(Stored::Unchanged);
+    }
+
+    connection.execute(
+        "INSERT INTO applications
+         (item_id, name, subtitle, packaging, launch_target, launch_is_aumid,
+          executable_path, arguments, working_directory)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(item_id) DO UPDATE
+         SET name = excluded.name, subtitle = excluded.subtitle, packaging = excluded.packaging,
+             launch_target = excluded.launch_target, launch_is_aumid = excluded.launch_is_aumid,
+             executable_path = excluded.executable_path, arguments = excluded.arguments,
+             working_directory = excluded.working_directory",
+        values,
+    )?;
+    Ok(if unchanged.is_some() { Stored::Updated } else { Stored::Added })
+}
+
 /// # Errors
 /// Returns an error when LOCALAPPDATA is unavailable.
 pub fn default_icon_cache_dir() -> Result<PathBuf, ApplicationStoreError> {
-    crate::storage::default_icon_cache_dir().map_err(|_| ApplicationStoreError::MissingLocalAppData)
+    crate::storage::default_icon_cache_dir().ok_or(ApplicationStoreError::MissingLocalAppData)
 }
 
 /// Cache key for an application icon. The name takes part so renamed or reinstalled
@@ -644,7 +624,7 @@ pub fn default_icon_cache_dir() -> Result<PathBuf, ApplicationStoreError> {
 #[must_use]
 pub fn icon_cache_key(item_id: &str, name: &str) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in item_id.as_bytes().iter().chain([0_u8].iter()).chain(name.as_bytes()) {
+    for byte in item_id.as_bytes().iter().chain(&[0_u8]).chain(name.as_bytes()) {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }

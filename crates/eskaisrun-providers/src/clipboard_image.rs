@@ -83,11 +83,13 @@ pub fn dib_to_png(dib: &[u8]) -> Result<(Vec<u8>, (u32, u32)), String> {
     for row in 0..rows {
         let source = if signed_height < 0 { row } else { rows - 1 - row };
         line.clear();
-        let bytes = &data[source * stride..source * stride + columns * bytes_per_pixel];
-        for pixel in bytes.chunks_exact(bytes_per_pixel) {
-            line.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        let bytes =
+            data.get(source * stride..).and_then(|rest| rest.get(..columns * bytes_per_pixel));
+        for pixel in bytes.unwrap_or_default().chunks_exact(bytes_per_pixel) {
+            let [blue, green, red, alpha @ ..] = pixel else { continue };
+            line.extend_from_slice(&[*red, *green, *blue]);
             if has_alpha {
-                line.push(pixel[3]);
+                line.extend_from_slice(alpha);
             }
         }
         std::io::Write::write_all(&mut stream, &line).map_err(|e| e.to_string())?;

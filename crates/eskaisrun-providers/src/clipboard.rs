@@ -1,19 +1,17 @@
+mod search;
+
 use std::{
     error::Error,
     fmt::{self, Write as _},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use eskaisrun_core::{
-    BUILTIN_COMMANDS, CommandId,
-    clipboard::{ClipFilter, ClipKind},
-};
+use eskaisrun_core::{BUILTIN_COMMANDS, CommandId, clipboard::ClipKind};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::nucleo_index::FuzzyIndex;
+pub use search::ClipboardSearch;
 
 pub const DEFAULT_MAX_UNPINNED: usize = 500;
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -23,7 +21,6 @@ pub const DEFAULT_MAX_UNPINNED_IMAGES: usize = 100;
 pub const LIST_TEXT_CHARS: usize = 2_000;
 const IMAGE_KEY_PREFIX: &str = "eskaisrun-image:";
 const MILLIS_PER_DAY: i64 = 86_400_000;
-const PINNED_RANK_BONUS: usize = 2;
 
 /// Image payload metadata; the pixels stay on disk as PNG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +189,7 @@ impl ClipboardStore {
         self.retention
     }
 
-    pub fn set_retention_policy(&mut self, retention: RetentionPolicy) {
+    pub const fn set_retention_policy(&mut self, retention: RetentionPolicy) {
         self.retention = retention;
     }
 
@@ -511,7 +508,7 @@ impl ClipboardStore {
             )
             .optional()
             .map_err(ClipboardError::from)
-            .map(std::option::Option::unwrap_or_default)
+            .map(Option::unwrap_or_default)
     }
 
     /// # Errors
@@ -688,95 +685,10 @@ impl ClipboardStore {
     }
 }
 
-/// In-memory fuzzy index. It never touches SQLite.
-pub struct ClipboardSearch {
-    index: FuzzyIndex<Arc<ClipboardEntry>>,
-}
-
-impl ClipboardSearch {
-    #[must_use]
-    pub fn new(entries: Vec<ClipboardEntry>) -> Self {
-        let mut search = Self::new_with_notify(entries, Arc::new(|| {}));
-        search.index.settle(8);
-        search
-    }
-
-    #[must_use]
-    pub fn new_with_notify(
-        entries: Vec<ClipboardEntry>,
-        notify: Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
-        let index =
-            FuzzyIndex::new(Arc::new(|entry: &Arc<ClipboardEntry>| entry.haystack()), notify);
-        let mut search = Self { index };
-        search.replace_entries(entries);
-        search
-    }
-
-    /// Replace the history and wait for its matches, so the caller can keep its selection.
-    ///
-    /// This takes a moment. The limit, a quarter of a second, only matters on a busy machine,
-    /// where giving up early would leave another entry selected.
-    pub fn refresh_entries(&mut self, entries: Vec<ClipboardEntry>) {
-        self.replace_entries(entries);
-        self.index.settle(16);
-    }
-
-    pub fn replace_entries(&mut self, entries: Vec<ClipboardEntry>) {
-        self.index.replace_items(entries.into_iter().map(Arc::new).collect());
-    }
-
-    pub fn set_query(&mut self, query: &str) {
-        self.index.set_query(query);
-    }
-
-    #[must_use]
-    pub fn tick(&mut self, timeout_millis: u64) -> bool {
-        self.index.tick(timeout_millis)
-    }
-
-    #[must_use]
-    pub fn results(&self, limit: usize) -> Vec<Arc<ClipboardEntry>> {
-        self.results_for(ClipFilter::All, limit)
-    }
-
-    /// Matches of one type. The filter applies before the limit.
-    #[must_use]
-    pub fn results_for(&self, filter: ClipFilter, limit: usize) -> Vec<Arc<ClipboardEntry>> {
-        let mut ranked = self.index.matched(usize::MAX);
-        ranked.retain(|(_, entry)| filter.accepts(entry.kind));
-
-        if self.index.query().is_empty() {
-            ranked.sort_by(|(_, left), (_, right)| {
-                right
-                    .pinned
-                    .cmp(&left.pinned)
-                    .then_with(|| left.pin_order.cmp(&right.pin_order))
-                    .then_with(|| right.last_used_at.cmp(&left.last_used_at))
-                    .then_with(|| right.id.cmp(&left.id))
-            });
-        } else {
-            ranked.sort_by_key(|(rank, entry)| {
-                let adjusted = rank.saturating_sub(usize::from(entry.pinned) * PINNED_RANK_BONUS);
-                (adjusted, !entry.pinned, *rank)
-            });
-        }
-
-        ranked.truncate(limit);
-        ranked.into_iter().map(|(_, entry)| entry).collect()
-    }
-
-    #[must_use]
-    pub fn search_blocking(&mut self, query: &str, limit: usize) -> Vec<Arc<ClipboardEntry>> {
-        let _ = self.index.search_blocking(query, limit);
-        self.results(limit)
-    }
-}
-
 /// # Errors
 /// Returns an error when LOCALAPPDATA is unavailable.
 pub fn default_database_path() -> Result<PathBuf, ClipboardError> {
-    crate::storage::default_database_path().map_err(|_| ClipboardError::MissingLocalAppData)
+    crate::storage::default_database_path().ok_or(ClipboardError::MissingLocalAppData)
 }
 
 #[must_use]
@@ -801,7 +713,7 @@ fn sqlite_limit(limit: usize) -> i64 {
 }
 
 fn list_text(text: &str) -> &str {
-    text.char_indices().nth(LIST_TEXT_CHARS).map_or(text, |(end, _)| &text[..end])
+    text.char_indices().nth(LIST_TEXT_CHARS).and_then(|(end, _)| text.get(..end)).unwrap_or(text)
 }
 
 const fn kind_name(kind: ClipKind) -> &'static str {
@@ -857,10 +769,12 @@ fn map_entry(row: &Row<'_>) -> rusqlite::Result<ClipboardEntry> {
 #[cfg(test)]
 mod tests {
     use std::{
-        env, fs,
+        env,
         sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
         time::Instant,
     };
+
+    use eskaisrun_core::clipboard::ClipFilter;
 
     use super::*;
 

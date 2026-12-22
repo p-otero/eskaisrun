@@ -23,6 +23,8 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
 };
 
+use super::{address, last_os_error, pointer, wide};
+
 /// Outcome of claiming the resident runtime.
 pub enum SingleInstance {
     /// This process owns the runtime and must keep the guard alive.
@@ -57,12 +59,14 @@ pub struct InstanceServer {
 impl Drop for InstanceServer {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        // SAFETY: this value owns the event, which stays open until the end of `drop`.
         unsafe {
             let _ = SetEvent(self.event);
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // SAFETY: both handles are owned here and the thread using the event has ended.
         unsafe {
             let _ = CloseHandle(self.event);
             let _ = CloseHandle(self.mutex);
@@ -75,12 +79,15 @@ where
     F: Fn() + Send + 'static,
 {
     let mutex_name = wide(&format!("Local\\EskaisRun.SingleInstance{suffix}.Mutex"));
+    // SAFETY: the name is null-terminated and outlives the call.
     let mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
     if mutex.is_null() {
         return Err(last_os_error("CreateMutexW"));
     }
 
+    // SAFETY: it only reads this thread's last error.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: `mutex` was opened above and is not used again.
         unsafe {
             let _ = CloseHandle(mutex);
         }
@@ -89,8 +96,10 @@ where
     }
 
     let event_name = wide(&format!("Local\\EskaisRun.SingleInstance{suffix}.Activate"));
+    // SAFETY: the name is null-terminated and outlives the call.
     let event = unsafe { CreateEventW(null(), 0, 0, event_name.as_ptr()) };
     if event.is_null() {
+        // SAFETY: `mutex` was opened above and is not used again.
         unsafe {
             let _ = CloseHandle(mutex);
         }
@@ -99,11 +108,12 @@ where
 
     let running = Arc::new(AtomicBool::new(true));
     let thread_running = Arc::clone(&running);
-    let event_addr = event as isize;
+    let event_addr = address(event);
     let thread =
         match thread::Builder::new().name("eskaisrun-activation".to_owned()).spawn(move || {
-            let event = event_addr as HANDLE;
+            let event = pointer(event_addr);
             while thread_running.load(Ordering::Acquire) {
+                // SAFETY: `InstanceServer` joins this thread before it closes the event.
                 let result = unsafe { WaitForSingleObject(event, INFINITE) };
                 if result != WAIT_OBJECT_0 || !thread_running.load(Ordering::Acquire) {
                     break;
@@ -113,6 +123,7 @@ where
         }) {
             Ok(thread) => thread,
             Err(error) => {
+                // SAFETY: the thread did not start, so nothing else uses the handles.
                 unsafe {
                     let _ = CloseHandle(event);
                     let _ = CloseHandle(mutex);
@@ -126,30 +137,25 @@ where
 
 fn signal_existing(suffix: &str) -> Result<(), String> {
     let event_name = wide(&format!("Local\\EskaisRun.SingleInstance{suffix}.Activate"));
+    // SAFETY: the name is null-terminated and outlives the call.
     let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr()) };
     if event.is_null() {
         return Err(last_os_error("OpenEventW"));
     }
 
+    // SAFETY: `event` was opened above and is still open.
     let signalled = unsafe {
         // This process is foreground while the user launches it, so it grants the
         // primary instance permission to foreground its launcher window.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         SetEvent(event)
     };
+    // SAFETY: `event` was opened above and is not used again.
     unsafe {
         let _ = CloseHandle(event);
     }
 
     if signalled == 0 { Err(last_os_error("SetEvent")) } else { Ok(()) }
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn last_os_error(operation: &str) -> String {
-    format!("{operation} failed: {}", std::io::Error::last_os_error())
 }
 
 #[cfg(test)]
