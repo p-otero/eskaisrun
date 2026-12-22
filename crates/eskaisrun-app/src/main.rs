@@ -30,7 +30,7 @@ use rune::{
     raw_window_handle::RawWindowHandle,
 };
 use runtime::{
-    EventSink, PlatformRuntime, PlatformStartup, UiRuntime, UpdateChecker,
+    CaptureStarter, EventSink, PlatformRuntime, PlatformStartup, UiRuntime, UpdateChecker,
     start_applications_worker, start_clipboard_worker, start_files_worker,
 };
 
@@ -102,9 +102,11 @@ fn start_launcher(
         .map_err(|error| format!("failed to initialize the application index: {error}"))?;
     let files = start_files_worker(ui_events.clone())
         .map_err(|error| format!("failed to initialize file search: {error}"))?;
+    let captures = CaptureStarter::new(clipboard.clone(), ui_events.clone(), view::INTERFACE_FONT);
     let platform = PlatformRuntime::start(PlatformStartup {
         worker: clipboard.clone(),
         applications: applications.worker.clone(),
+        captures: captures.clone(),
         ui_events: ui_events.clone(),
         native_hwnd: Arc::clone(native_hwnd),
         launcher_hotkey: mode.launcher_hotkey(&stored.settings.launcher_hotkey),
@@ -125,6 +127,7 @@ fn start_launcher(
             applications: applications.worker,
             files,
             updates: UpdateChecker::new(ui_events.clone()),
+            captures,
         },
         native_hwnd: Arc::clone(native_hwnd),
         clock: text::Clock::system,

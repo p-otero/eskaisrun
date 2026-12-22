@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "eskaisrun"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "eskaisrun-core",
@@ -147,11 +147,11 @@ dependencies = [
 
 [[package]]
 name = "eskaisrun-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "eskaisrun-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "global-hotkey",
  "windows",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "eskaisrun-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eskaisrun-core",
  "nucleo",

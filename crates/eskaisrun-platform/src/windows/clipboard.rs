@@ -460,7 +460,7 @@ pub fn restore_foreground_and_paste(launcher: isize, target: isize) -> Result<()
     send_ctrl_v()
 }
 
-fn wait_until(condition: impl Fn() -> bool) -> bool {
+pub(super) fn wait_until(condition: impl Fn() -> bool) -> bool {
     for _ in 0..50 {
         if condition() {
             return true;

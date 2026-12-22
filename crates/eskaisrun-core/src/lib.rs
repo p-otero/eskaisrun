@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod files;
 pub mod settings;
 pub mod snippets;
+pub mod web;
 
 /// Identifies the high-level source of a launcher result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub enum ProviderKind {
 /// Stable identifier for a built-in `EskaisRun` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandId {
+    AnnotateArea,
+    CaptureArea,
     ClipboardHistory,
     SearchFiles,
     Settings,
@@ -29,6 +32,8 @@ impl CommandId {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::AnnotateArea => "annotate-area",
+            Self::CaptureArea => "capture-area",
             Self::ClipboardHistory => "clipboard-history",
             Self::SearchFiles => "search-files",
             Self::Settings => "settings",
@@ -66,6 +71,16 @@ pub enum ViewOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandTarget {
     View(LauncherViewId),
+    Capture(CaptureKind),
+}
+
+/// What happens once a part of the screen is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureKind {
+    /// It is copied at once.
+    Copy,
+    /// The user can draw on it first.
+    Annotate,
 }
 
 /// Immutable metadata for a built-in command.
@@ -83,6 +98,8 @@ pub struct CommandDefinition {
 pub enum RootItemKind {
     Application,
     BuiltInCommand,
+    /// Its identifier is the address.
+    WebPage,
 }
 
 impl RootItemKind {
@@ -91,6 +108,7 @@ impl RootItemKind {
         match self {
             Self::Application => "application",
             Self::BuiltInCommand => "built-in-command",
+            Self::WebPage => "web-page",
         }
     }
 }
@@ -175,6 +193,10 @@ pub struct RootItemTraits {
 #[must_use]
 pub fn root_item_actions(kind: RootItemKind, traits: RootItemTraits) -> Vec<RootItemAction> {
     let mut actions = vec![RootItemAction::Open];
+    // It only lasts as long as the query, so there is nothing to configure.
+    if kind == RootItemKind::WebPage {
+        return actions;
+    }
     if kind == RootItemKind::Application && traits.supports_administrator_actions {
         actions.push(RootItemAction::RunAsAdministrator);
         actions.push(RootItemAction::ShowInExplorer);
@@ -190,6 +212,22 @@ pub fn root_item_actions(kind: RootItemKind, traits: RootItemTraits) -> Vec<Root
     }
     actions
 }
+
+pub const ANNOTATE_AREA_COMMAND: CommandDefinition = CommandDefinition {
+    id: CommandId::AnnotateArea,
+    name: "Screenshot and Annotate",
+    category: CommandCategory::Utilities,
+    icon: Some("A"),
+    target: CommandTarget::Capture(CaptureKind::Annotate),
+};
+
+pub const CAPTURE_AREA_COMMAND: CommandDefinition = CommandDefinition {
+    id: CommandId::CaptureArea,
+    name: "Screenshot Area",
+    category: CommandCategory::Utilities,
+    icon: Some("X"),
+    target: CommandTarget::Capture(CaptureKind::Copy),
+};
 
 /// Clipboard History is deliberately a command, not a Root Search provider.
 pub const CLIPBOARD_HISTORY_COMMAND: CommandDefinition = CommandDefinition {
@@ -226,8 +264,14 @@ pub const SNIPPETS_COMMAND: CommandDefinition = CommandDefinition {
 };
 
 /// Built-in commands currently discoverable from Root Search.
-pub const BUILTIN_COMMANDS: [CommandDefinition; 4] =
-    [CLIPBOARD_HISTORY_COMMAND, SEARCH_FILES_COMMAND, SETTINGS_COMMAND, SNIPPETS_COMMAND];
+pub const BUILTIN_COMMANDS: [CommandDefinition; 6] = [
+    ANNOTATE_AREA_COMMAND,
+    CAPTURE_AREA_COMMAND,
+    CLIPBOARD_HISTORY_COMMAND,
+    SEARCH_FILES_COMMAND,
+    SETTINGS_COMMAND,
+    SNIPPETS_COMMAND,
+];
 
 /// Current interaction mode inside a launcher view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -508,20 +552,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_command_opens_its_own_view() {
-        let views = BUILTIN_COMMANDS.map(|command| {
-            let CommandTarget::View(view) = command.target;
-            (command.id.as_str(), view)
-        });
+    fn every_command_does_its_own_thing() {
+        use CommandTarget::{Capture, View};
+
         assert_eq!(
-            views,
+            BUILTIN_COMMANDS.map(|command| (command.id.as_str(), command.target)),
             [
-                ("clipboard-history", LauncherViewId::ClipboardHistory),
-                ("search-files", LauncherViewId::SearchFiles),
-                ("settings", LauncherViewId::Settings),
-                ("snippets", LauncherViewId::Snippets),
+                ("annotate-area", Capture(CaptureKind::Annotate)),
+                ("capture-area", Capture(CaptureKind::Copy)),
+                ("clipboard-history", View(LauncherViewId::ClipboardHistory)),
+                ("search-files", View(LauncherViewId::SearchFiles)),
+                ("settings", View(LauncherViewId::Settings)),
+                ("snippets", View(LauncherViewId::Snippets)),
             ]
         );
+    }
+
+    #[test]
+    fn a_web_page_can_only_be_opened() {
+        let actions = root_item_actions(RootItemKind::WebPage, RootItemTraits::default());
+        assert_eq!(actions, vec![RootItemAction::Open]);
     }
 
     #[test]

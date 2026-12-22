@@ -12,8 +12,8 @@ use eskaisrun_providers::{
 };
 
 use super::{
-    AppEvent, ApplicationsWorker, ClipboardWorker, EventSink, activate_root, launch_target,
-    other_foreground,
+    AppEvent, ApplicationsWorker, CaptureStarter, ClipboardWorker, EventSink, activate_root,
+    launch_target, other_foreground,
 };
 
 const LAUNCHER_HOTKEY_SLOT: &str = "launcher";
@@ -89,6 +89,7 @@ fn start_tray(native_hwnd: &Arc<AtomicIsize>, ui_events: &EventSink) -> Option<T
 pub(crate) struct PlatformStartup<'a> {
     pub worker: ClipboardWorker,
     pub applications: ApplicationsWorker,
+    pub captures: CaptureStarter,
     pub ui_events: EventSink,
     pub native_hwnd: Arc<AtomicIsize>,
     pub launcher_hotkey: Option<StoredCommandHotkey>,
@@ -102,6 +103,7 @@ pub(crate) struct PlatformRuntime {
     _tray: Option<Tray>,
     worker: ClipboardWorker,
     applications: ApplicationsWorker,
+    captures: CaptureStarter,
     ui_events: EventSink,
     native_hwnd: Arc<AtomicIsize>,
     registered_application_hotkeys: Vec<LoadedApplicationHotkey>,
@@ -116,6 +118,7 @@ impl PlatformRuntime {
         let PlatformStartup {
             worker,
             applications,
+            captures,
             ui_events,
             native_hwnd,
             launcher_hotkey,
@@ -133,6 +136,7 @@ impl PlatformRuntime {
             _tray: start_tray(&native_hwnd, &ui_events),
             worker,
             applications,
+            captures,
             ui_events,
             native_hwnd,
             registered_application_hotkeys: Vec::new(),
@@ -221,6 +225,7 @@ impl PlatformRuntime {
             RootItemKind::Application => {
                 self.applications.set_hotkey(key.id.clone(), None);
             }
+            RootItemKind::WebPage => {}
         }
         self.registered_application_hotkeys.retain(|binding| binding.item_id != key.id);
         Ok(())
@@ -308,7 +313,16 @@ impl PlatformRuntime {
                 else {
                     return Err("Command is not registered".to_owned());
                 };
-                let CommandTarget::View(view) = definition.target;
+                let view = match definition.target {
+                    CommandTarget::View(view) => view,
+                    CommandTarget::Capture(kind) => {
+                        // The launcher stays as it is: it may be what the user wants to capture.
+                        let captures = self.captures.clone();
+                        return self.hotkeys.register(&slot, &hotkey.canonical, move || {
+                            captures.start(kind, None);
+                        });
+                    }
+                };
                 let hwnd = Arc::clone(&self.native_hwnd);
                 let ui_events = self.ui_events.clone();
                 self.hotkeys.register(&slot, &hotkey.canonical, move || {

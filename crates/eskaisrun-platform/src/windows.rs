@@ -1,6 +1,7 @@
 #![expect(unsafe_code, reason = "this module is the only door to the Win32 API")]
 
 pub mod apps;
+pub mod capture;
 pub mod clipboard;
 mod com;
 pub mod files;

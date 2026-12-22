@@ -159,6 +159,7 @@ const fn kind_rank(kind: RootItemKind) -> u8 {
     match kind {
         RootItemKind::BuiltInCommand => 0,
         RootItemKind::Application => 1,
+        RootItemKind::WebPage => 2,
     }
 }
 

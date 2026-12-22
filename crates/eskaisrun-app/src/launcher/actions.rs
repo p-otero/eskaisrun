@@ -5,7 +5,7 @@ use super::{
     ItemLaunch, KeyEvent, Launcher, LauncherViewId, Ordering, RootConfigAction, RootItem,
     RootItemAction, RootItemKey, RootItemKind, SnippetAction, TextEdit, Tx, ViewOrigin,
     clip_actions, clip_traits, command_for_key, launch_target, launch_target_as_administrator,
-    reveal_in_explorer, shortcut_from_key,
+    open_web_page, reveal_in_explorer, shortcut_from_key,
 };
 use crate::runtime::SnippetCommand;
 
@@ -57,18 +57,34 @@ impl Launcher {
     }
 
     fn open_root_item(&mut self, item: &RootItem) {
-        if item.key.kind == RootItemKind::Application {
-            self.launch_application(item, false);
-            return;
+        match item.key.kind {
+            RootItemKind::Application => {
+                self.launch_application(item, false);
+                return;
+            }
+            RootItemKind::WebPage => {
+                match open_web_page(&item.key.id) {
+                    Ok(()) => self.hide(),
+                    Err(error) => self.status = format!("Could not open the browser: {error}"),
+                }
+                return;
+            }
+            RootItemKind::BuiltInCommand => {}
         }
         let Some(command) =
             BUILTIN_COMMANDS.iter().find(|command| command.id.as_str() == item.key.id)
         else {
             return;
         };
-        let CommandTarget::View(view) = command.target;
         self.runtime.worker.record_command_use(command.id);
-        self.go_to(view);
+        match command.target {
+            CommandTarget::View(view) => self.go_to(view),
+            CommandTarget::Capture(kind) => {
+                self.hide();
+                let closing = self.native_hwnd.load(Ordering::Acquire);
+                self.runtime.captures.start(kind, Some(closing));
+            }
+        }
     }
 
     /// Open a view from inside the launcher, so `Escape` comes back to Root Search.

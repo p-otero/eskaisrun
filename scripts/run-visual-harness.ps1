@@ -72,7 +72,7 @@ try {
     Send-EskaisRunKey -VirtualKey 0x1B # Escape: return to Root Search
     Wait-EskaisRunRedraw -Handle $handle -After "returning to Root Search"
 
-    # Secrets are not part of Root Search; an unmatched query shows the empty state.
+    # Secrets are not part of Root Search; an unmatched query only offers the web.
     Send-EskaisRunText -Text "vpn"
     Save-Scenario "04" "search-no-match"
 
