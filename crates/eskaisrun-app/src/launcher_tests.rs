@@ -66,15 +66,28 @@ impl Harness {
 
     /// Draw once every search has finished, as the window does when it is notified.
     fn frame(&mut self) {
+        self.settle();
+        self.ui.frame(1.0 / 60.0);
+        // Typed text reaches the launcher while drawing, and that starts another search.
+        if self.settle() {
+            self.ui.frame(1.0 / 60.0);
+        }
+    }
+
+    /// Wait for the searches. Returns whether there are new matches to draw.
+    fn settle(&mut self) -> bool {
+        let mut changed = false;
         self.ui.update(|launcher, _| {
             if launcher.clipboard_search.settle() {
                 launcher.collect_clips();
+                changed = true;
             }
             if launcher.root_search.settle() {
                 launcher.collect_root();
+                changed = true;
             }
         });
-        self.ui.frame(1.0 / 60.0);
+        changed
     }
 
     fn event(&mut self, event: AppEvent) {
