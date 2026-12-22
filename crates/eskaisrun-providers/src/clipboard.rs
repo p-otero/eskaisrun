@@ -622,7 +622,7 @@ impl ClipboardStore {
         Ok(())
     }
 
-    /// Add kinds, labels, images and pin order to databases written before 0.2.
+    /// Add kinds, labels, images and pin order to databases written by the first builds.
     fn migrate_clipboard_entries(&self) -> Result<(), ClipboardError> {
         if !self.has_column("clipboard_entries", "kind")? {
             let transaction = self.connection.unchecked_transaction()?;
@@ -645,7 +645,7 @@ impl ClipboardStore {
         self.describe_entries()
     }
 
-    /// Fill in the kind, preview and length of entries that 0.1 wrote, before the migration or
+    /// Fill in the kind, preview and length of entries that the first builds wrote, before the migration or
     /// after going back to it for a while.
     fn describe_entries(&self) -> Result<(), ClipboardError> {
         // The index is normally empty, so finding nothing to do does not read the history.
@@ -1033,7 +1033,7 @@ mod tests {
             assert_eq!(entries[2].char_count, 16);
         }
 
-        // Version 0.1 opens the migrated database too, and only fills in the columns it knows.
+        // The first builds open the migrated database too, and only fill in the columns they know.
         ClipboardStore::open(&path)?.connection.execute(
             "INSERT INTO clipboard_entries (text, content_hash, created_at, last_used_at, pinned)
              VALUES ('https://example.com', 'w', 1, 40, 0)",

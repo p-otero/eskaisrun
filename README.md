@@ -2,6 +2,12 @@
 
 A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberately focused on speed, low memory usage, clipboard history, and secure access to project credentials.
 
+## Install
+
+Download `EskaisRun-<version>-setup.exe` from the [latest release](https://github.com/p-otero/eskaisrun/releases/latest). It needs 64-bit Windows 10 (1809) or later and no administrator rights. The installer is not signed yet, so Windows may ask before running it.
+
+Open it with `Alt+Space`. `Ctrl+K` shows what can be done with the selected item and `Ctrl+,` opens Settings.
+
 ## Product principles
 
 - **Keyboard first** — mouse optional for the core workflow.
@@ -47,3 +53,7 @@ See [Engineering Baseline](docs/ENGINEERING.md) and the [ADRs](docs/adr/).
 - [PRD](docs/PRD.md)
 - [Engineering Baseline](docs/ENGINEERING.md)
 - [Interactive HTML mockup](mockup/index.html)
+
+## License
+
+[MIT](LICENSE). Geist is under the [SIL Open Font License](crates/eskaisrun-app/assets/fonts/OFL.txt) and the Lucide icons under [their own license](crates/eskaisrun-app/assets/icons/LUCIDE-LICENSE.txt).
