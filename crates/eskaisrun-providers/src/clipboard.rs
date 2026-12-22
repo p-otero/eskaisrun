@@ -618,36 +618,53 @@ impl ClipboardStore {
 
     /// Add kinds, labels, images and pin order to databases written before 0.2.
     fn migrate_clipboard_entries(&self) -> Result<(), ClipboardError> {
-        if self.has_column("clipboard_entries", "kind")? {
-            return Ok(());
+        if !self.has_column("clipboard_entries", "kind")? {
+            let transaction = self.connection.unchecked_transaction()?;
+            transaction.execute_batch(
+                "ALTER TABLE clipboard_entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+                 ALTER TABLE clipboard_entries ADD COLUMN preview TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE clipboard_entries ADD COLUMN char_count INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE clipboard_entries ADD COLUMN label TEXT;
+                 ALTER TABLE clipboard_entries ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE clipboard_entries ADD COLUMN image_width INTEGER;
+                 ALTER TABLE clipboard_entries ADD COLUMN image_height INTEGER;
+                 ALTER TABLE clipboard_entries ADD COLUMN image_bytes INTEGER;
+                 UPDATE clipboard_entries AS entry SET pin_order = 1 + (
+                   SELECT COUNT(*) FROM clipboard_entries AS other
+                   WHERE other.pinned = 1 AND (other.last_used_at, other.id) > (entry.last_used_at, entry.id)
+                 ) WHERE pinned = 1;",
+            )?;
+            transaction.commit()?;
         }
+        self.describe_entries()
+    }
 
+    /// Fill in the kind, preview and length of entries that 0.1 wrote, before the migration or
+    /// after going back to it for a while.
+    fn describe_entries(&self) -> Result<(), ClipboardError> {
+        // The index is normally empty, so finding nothing to do does not read the history.
+        self.connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_clipboard_undescribed
+               ON clipboard_entries(id) WHERE char_count = 0 AND kind <> 'image';",
+        )?;
         let transaction = self.connection.unchecked_transaction()?;
-        transaction.execute_batch(&format!(
-            "ALTER TABLE clipboard_entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
-             ALTER TABLE clipboard_entries ADD COLUMN preview TEXT NOT NULL DEFAULT '';
-             ALTER TABLE clipboard_entries ADD COLUMN char_count INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE clipboard_entries ADD COLUMN label TEXT;
-             ALTER TABLE clipboard_entries ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE clipboard_entries ADD COLUMN image_width INTEGER;
-             ALTER TABLE clipboard_entries ADD COLUMN image_height INTEGER;
-             ALTER TABLE clipboard_entries ADD COLUMN image_bytes INTEGER;
-             UPDATE clipboard_entries
-               SET preview = substr(text, 1, {LIST_TEXT_CHARS}), char_count = length(text);
-             UPDATE clipboard_entries AS entry SET pin_order = 1 + (
-               SELECT COUNT(*) FROM clipboard_entries AS other
-               WHERE other.pinned = 1 AND (other.last_used_at, other.id) > (entry.last_used_at, entry.id)
-             ) WHERE pinned = 1;"
-        ))?;
         {
-            let mut read = transaction.prepare("SELECT id, preview FROM clipboard_entries")?;
-            let previews = read
-                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            let mut read = transaction.prepare(
+                "SELECT id, substr(text, 1, ?1), length(text) FROM clipboard_entries
+                 WHERE char_count = 0 AND kind <> 'image'",
+            )?;
+            let entries = read
+                .query_map([sqlite_limit(LIST_TEXT_CHARS)], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut write =
-                transaction.prepare("UPDATE clipboard_entries SET kind = ?1 WHERE id = ?2")?;
-            for (id, preview) in previews {
-                write.execute(params![kind_name(ClipKind::of_text(&preview)), id])?;
+            let mut write = transaction.prepare(
+                "UPDATE clipboard_entries SET kind = ?1, preview = ?2, char_count = ?3
+                 WHERE id = ?4",
+            )?;
+            for (id, preview, length) in entries {
+                let kind = kind_name(ClipKind::of_text(&preview));
+                write.execute(params![kind, preview, length, id])?;
             }
         }
         transaction.commit()?;
@@ -1009,6 +1026,17 @@ mod tests {
             assert_eq!(entries[2].text, "https://rune.dev");
             assert_eq!(entries[2].char_count, 16);
         }
+
+        // Version 0.1 opens the migrated database too, and only fills in the columns it knows.
+        ClipboardStore::open(&path)?.connection.execute(
+            "INSERT INTO clipboard_entries (text, content_hash, created_at, last_used_at, pinned)
+             VALUES ('https://example.com', 'w', 1, 40, 0)",
+            [],
+        )?;
+        let entries = ClipboardStore::open(&path)?.recent(10)?;
+        assert_eq!(ids(&entries), vec![3, 2, 4, 1]);
+        assert_eq!(entries[2].kind, ClipKind::Link);
+        assert_eq!((entries[2].text.as_str(), entries[2].char_count), ("https://example.com", 19));
         let _ = fs::remove_file(path);
         Ok(())
     }

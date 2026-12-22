@@ -27,6 +27,8 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The crates of this repository depend on each other by path, without a version to keep in step.
+allow-wildcard-paths = true
 # Technologies stay behind the crate that owns them, also through other dependencies.
 deny = [
   { crate = "rusqlite", wrappers = ["eskaisrun-providers"] },
