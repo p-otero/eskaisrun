@@ -6,7 +6,7 @@ EskaisRun is deliberately small, native, keyboard-first, and performance-sensiti
 
 - Rust stable, edition 2024.
 - Windows 11 x64 first. Linux is a later platform target behind platform boundaries.
-- GPUI family for the desktop UI. M1 should prefer `gpui-kit` 0.6.x as the integration facade because it keeps GPUI/base/component versions aligned; the exact version is pinned when M1 lands.
+- Rune for the desktop UI, drawn on the CPU and pinned to an exact commit (see [ADR 0004](adr/0004-rune-ui.md)).
 - `Nucleo` for unified fuzzy matching/ranking when search is introduced.
 - SQLite for durable clipboard history, frecency and settings when persistence is introduced.
 - `windows-rs` for Windows APIs.
@@ -17,7 +17,7 @@ EskaisRun is deliberately small, native, keyboard-first, and performance-sensiti
 
 ## Workspace boundaries
 
-- `eskaisrun-core`: pure domain state, commands, ranking primitives and interaction state. No GPUI, Win32, SQLite or provider-specific dependencies.
+- `eskaisrun-core`: pure domain state, commands, ranking primitives and interaction state. No Rune, Win32, SQLite or provider-specific dependencies.
 - `eskaisrun-platform`: OS integration such as global hotkeys, clipboard primitives, foreground-window behavior and later platform adapters.
 - `eskaisrun-providers`: applications, clipboard, secrets and file providers. May depend on core; must not depend on the app crate.
 - `eskaisrun-app`: composition root and UI shell. It may depend on the other crates.
@@ -52,7 +52,7 @@ CI mirrors these checks. Plain `cargo test --workspace` remains a valid fallback
 
 ### Unit
 
-Core state and command behavior should be testable without opening a GPUI window. Keyboard navigation is modeled as commands/state transitions rather than scattered key-conditionals.
+Core state and command behavior should be testable without opening a window. Keyboard navigation is modeled as commands/state transitions rather than scattered key-conditionals.
 
 ### Integration
 
@@ -60,7 +60,7 @@ Providers should be testable with fakes. Security-sensitive clipboard behavior r
 
 ### E2E
 
-M1 starts with a Windows smoke path and headless/state-level interaction tests. Native UI automation is added only when the accessibility tree and GPUI integration are stable enough to avoid flaky CI.
+M1 starts with a Windows smoke path and headless/state-level interaction tests. Native UI automation is added only when the accessibility tree and Rune integration are stable enough to avoid flaky CI.
 
 Any user-facing interaction must have a keyboard-only acceptance path.
 
@@ -70,7 +70,7 @@ Initial targets are hypotheses until measured on a real build:
 
 - cold startup: < 150 ms target;
 - warm global-hotkey activation to first visible frame: < 30 ms target;
-- idle working set: < 40 MB target;
+- idle private memory: < 15 MB hidden, < 25 MB visible;
 - idle CPU: effectively 0%;
 - unified search over 10k in-memory candidates: < 5 ms target.
 
@@ -88,7 +88,7 @@ A significant regression should be called out in the PR even when it is not yet 
 
 ## CI/CD
 
-Required CI runs on `windows-latest` because Windows is the supported product platform. Linux checks are added only once Linux code exists.
+Required CI runs on GitHub-hosted runners. Everything that builds runs on `windows-latest`, because Windows is the supported product platform; formatting, architecture and dependency checks run on Linux, where minutes cost less. Performance validation is started by hand and compares two builds on the same machine.
 
 Tags matching `v*` build a release binary, generate SHA-256 checksums and create a GitHub Release with a per-user Inno Setup installer (`EskaisRun-<version>-setup.exe`). Release builds are GUI-subsystem executables verified by `scripts/verify-gui-subsystem.ps1`. Code signing, WinGet and auto-update remain explicitly deferred.
 

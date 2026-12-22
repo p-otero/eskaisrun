@@ -319,12 +319,12 @@ mod tests {
             let started = Instant::now();
             let results = search.search_blocking("dck cmd", 20);
             let query_millis = started.elapsed().as_secs_f64() * 1_000.0;
-            assert!(!results.is_empty());
+            assert_ne!(results, []);
 
             let started = Instant::now();
             let empty = search.search_blocking("", 20);
             let empty_millis = started.elapsed().as_secs_f64() * 1_000.0;
-            assert!(!empty.is_empty());
+            assert_ne!(empty, []);
 
             eprintln!(
                 "[benchmark] root_search applications={applications} commands={commands} query_ms={query_millis:.3} empty_query_ms={empty_millis:.3}"

@@ -1,6 +1,6 @@
 # ADR 0001: Rust and the GPUI family for the native shell
 
-- Status: Accepted for M1
+- Status: Superseded by [ADR 0004](0004-rune-ui.md) for the UI toolkit
 - Date: 2026-09-14
 
 ## Context

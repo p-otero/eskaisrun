@@ -137,6 +137,7 @@ try {
         else {
             Send-EskaisRunAltSpace
         }
+        $handle = Wait-EskaisRunWindow -Process $process
         Wait-WindowVisibility -Handle $handle -Visible $true
         $activationWatch.Stop()
         $hotkeyLatencies += $activationWatch.Elapsed.TotalMilliseconds
@@ -162,7 +163,7 @@ foreach ($line in $logLines) {
     if ($line -match 'startup_to_first_render_ms=([0-9.]+)') {
         $internalStartup = [double]$matches[1]
     }
-    if ($line -match 'hotkey_to_native_show_ms=([0-9.]+)') {
+    if ($line -match 'activation_to_first_frame_ms=([0-9.]+)') {
         $internalHotkey += [double]$matches[1]
     }
 }
@@ -207,7 +208,7 @@ $report = [ordered]@{
         input_to_visible_p50_ms = $hotkeyP50
         input_to_visible_p95_ms = $hotkeyP95
         input_to_visible_max_ms = [Math]::Round($hotkeyMax, 3)
-        internal_native_show_p95_ms = $internalHotkeyP95
+        internal_first_frame_p95_ms = $internalHotkeyP95
     }
     stability = [ordered]@{
         working_set_private_before_toggles_mb = [Math]::Round($workingSetPrivateBeforeTogglesMb, 2)
@@ -226,7 +227,7 @@ $report = [ordered]@{
     }
     provisional_budgets = [ordered]@{
         process_to_window_under_150ms = ($processToWindowMs -lt 150)
-        idle_working_set_under_40mb = ($workingSetAvg -lt 40)
+        idle_private_memory_under_25mb = ($workingSetPrivateAvg -lt 25)
         idle_cpu_under_0_2_percent = ($cpuAvg -lt 0.2)
         hotkey_p95_under_30ms = ($hotkeyP95 -lt 30)
     }

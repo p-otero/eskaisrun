@@ -1,25 +1,50 @@
 use std::{
     error::Error,
-    fmt, fs,
+    fmt::{self, Write as _},
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use eskaisrun_core::{BUILTIN_COMMANDS, CommandId};
+use eskaisrun_core::{
+    BUILTIN_COMMANDS, CommandId,
+    clipboard::{ClipFilter, ClipKind},
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::nucleo_index::FuzzyIndex;
 
 pub const DEFAULT_MAX_UNPINNED: usize = 500;
 pub const DEFAULT_RETENTION_DAYS: i64 = 30;
+/// Images are much larger than text, so they get a tighter cap of their own.
+pub const DEFAULT_MAX_UNPINNED_IMAGES: usize = 100;
+/// How much of each text stays in memory for listing and searching.
+pub const LIST_TEXT_CHARS: usize = 2_000;
+const IMAGE_KEY_PREFIX: &str = "eskaisrun-image:";
 const MILLIS_PER_DAY: i64 = 86_400_000;
 const PINNED_RANK_BONUS: usize = 2;
+
+/// Image payload metadata; the pixels stay on disk as PNG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardImage {
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardEntry {
     pub id: i64,
+    /// The start of the text, at most [`LIST_TEXT_CHARS`]; empty for images.
+    /// [`ClipboardStore::full_text`] reads the whole of it.
     pub text: String,
+    pub kind: ClipKind,
+    pub image: Option<ClipboardImage>,
+    /// Characters in the full text.
+    pub char_count: i64,
+    pub label: Option<String>,
+    pub pin_order: i64,
     pub content_hash: String,
     pub created_at: i64,
     pub last_used_at: i64,
@@ -28,9 +53,33 @@ pub struct ClipboardEntry {
     pub source_app: Option<String>,
 }
 
+impl ClipboardEntry {
+    /// Whether `text` was cut and the rest is only in the database.
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        usize::try_from(self.char_count).unwrap_or(usize::MAX) > LIST_TEXT_CHARS
+    }
+
+    fn haystack(&self) -> String {
+        let mut haystack = self.label.clone().unwrap_or_default();
+        haystack.push(' ');
+        haystack.push_str(&self.text);
+        if let Some(image) = self.image {
+            // Writing to a `String` cannot fail.
+            let _ = write!(haystack, "image {}x{}", image.width, image.height);
+        }
+        if let Some(source) = &self.source_app {
+            haystack.push(' ');
+            haystack.push_str(source);
+        }
+        haystack
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionPolicy {
     pub max_unpinned: usize,
+    pub max_unpinned_images: usize,
     pub retention_millis: i64,
 }
 
@@ -38,6 +87,7 @@ impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
             max_unpinned: DEFAULT_MAX_UNPINNED,
+            max_unpinned_images: DEFAULT_MAX_UNPINNED_IMAGES,
             retention_millis: DEFAULT_RETENTION_DAYS * MILLIS_PER_DAY,
         }
     }
@@ -99,10 +149,12 @@ impl From<rusqlite::Error> for ClipboardError {
     }
 }
 
-/// SQLite boundary. Callers keep it off the GPUI render path.
+/// SQLite boundary. Callers keep it off the UI thread.
 pub struct ClipboardStore {
     connection: Connection,
     retention: RetentionPolicy,
+    /// `None` for in-memory stores, which cannot hold images.
+    image_dir: Option<PathBuf>,
 }
 
 impl ClipboardStore {
@@ -120,7 +172,8 @@ impl ClipboardStore {
             fs::create_dir_all(parent)?;
         }
         let connection = Connection::open(path)?;
-        let store = Self { connection, retention: RetentionPolicy::default() };
+        let image_dir = path.parent().map(|parent| parent.join("clipboard-images"));
+        let store = Self { connection, retention: RetentionPolicy::default(), image_dir };
         store.initialize()?;
         Ok(store)
     }
@@ -129,7 +182,7 @@ impl ClipboardStore {
     /// Returns an error when the in-memory schema cannot be initialized.
     pub fn open_in_memory() -> Result<Self, ClipboardError> {
         let connection = Connection::open_in_memory()?;
-        let store = Self { connection, retention: RetentionPolicy::default() };
+        let store = Self { connection, retention: RetentionPolicy::default(), image_dir: None };
         store.initialize()?;
         Ok(store)
     }
@@ -175,9 +228,17 @@ impl ClipboardStore {
         } else {
             self.connection.execute(
                 "INSERT INTO clipboard_entries
-                 (text, content_hash, created_at, last_used_at, use_count, pinned, source_app)
-                 VALUES (?1, ?2, ?3, ?3, 0, 0, ?4)",
-                params![text, stable_content_hash(text), now_millis, source_app],
+                 (text, content_hash, created_at, last_used_at, source_app, kind, preview, char_count)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    text,
+                    stable_content_hash(text.as_bytes()),
+                    now_millis,
+                    source_app,
+                    kind_name(ClipKind::of_text(text)),
+                    list_text(text),
+                    sqlite_limit(text.chars().count()),
+                ],
             )?;
             self.connection.last_insert_rowid()
         };
@@ -186,15 +247,72 @@ impl ClipboardStore {
         self.entry(id)
     }
 
+    /// Store a copied image as a PNG file, or promote it when it is already there.
+    ///
+    /// # Errors
+    /// Returns an error when the image file or SQLite cannot be written.
+    pub fn ingest_image(
+        &self,
+        png: &[u8],
+        size: (u32, u32),
+        source_app: Option<&str>,
+        now_millis: i64,
+    ) -> Result<Option<ClipboardEntry>, ClipboardError> {
+        let Some(directory) = &self.image_dir else {
+            return Ok(None);
+        };
+        let hash = stable_content_hash(png);
+        let file = directory.join(format!("{hash}.png"));
+        if !file.exists() {
+            fs::create_dir_all(directory)?;
+            fs::write(&file, png)?;
+        }
+        self.connection.execute(
+            "INSERT INTO clipboard_entries
+             (text, content_hash, created_at, last_used_at, source_app, kind,
+              image_width, image_height, image_bytes)
+             VALUES (?1, ?2, ?3, ?3, ?4, 'image', ?5, ?6, ?7)
+             ON CONFLICT(text) DO UPDATE SET
+               last_used_at = excluded.last_used_at,
+               source_app = COALESCE(excluded.source_app, source_app)",
+            params![
+                format!("{IMAGE_KEY_PREFIX}{hash}"),
+                hash,
+                now_millis,
+                source_app,
+                size.0,
+                size.1,
+                sqlite_limit(png.len()),
+            ],
+        )?;
+        self.apply_retention(now_millis)?;
+        self.connection
+            .query_row(
+                &format!("SELECT {ENTRY_COLUMNS} FROM clipboard_entries WHERE text = ?1"),
+                params![format!("{IMAGE_KEY_PREFIX}{hash}")],
+                map_entry,
+            )
+            .optional()
+            .map_err(ClipboardError::from)
+    }
+
+    /// PNG file of an image entry.
+    #[must_use]
+    pub fn image_path(&self, entry: &ClipboardEntry) -> Option<PathBuf> {
+        entry.image?;
+        Some(self.image_dir.as_ref()?.join(format!("{}.png", entry.content_hash)))
+    }
+
+    /// Pinned entries in their own order, then the rest by recency.
+    ///
     /// # Errors
     /// Returns an error when SQLite cannot read Clipboard History.
     pub fn recent(&self, limit: usize) -> Result<Vec<ClipboardEntry>, ClipboardError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, text, content_hash, created_at, last_used_at, use_count, pinned, source_app
-             FROM clipboard_entries
-             ORDER BY pinned DESC, last_used_at DESC, id DESC
-             LIMIT ?1",
-        )?;
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {ENTRY_COLUMNS} FROM clipboard_entries
+             ORDER BY pinned DESC, CASE WHEN pinned THEN pin_order END, last_used_at DESC, id DESC
+             LIMIT ?1"
+        ))?;
         let rows = statement.query_map(params![sqlite_limit(limit)], map_entry)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(ClipboardError::from)
     }
@@ -204,13 +322,103 @@ impl ClipboardStore {
     pub fn entry(&self, id: i64) -> Result<Option<ClipboardEntry>, ClipboardError> {
         self.connection
             .query_row(
-                "SELECT id, text, content_hash, created_at, last_used_at, use_count, pinned, source_app
-                 FROM clipboard_entries WHERE id = ?1",
+                &format!("SELECT {ENTRY_COLUMNS} FROM clipboard_entries WHERE id = ?1"),
                 params![id],
                 map_entry,
             )
             .optional()
             .map_err(ClipboardError::from)
+    }
+
+    /// The whole copied text; `None` for images and missing entries.
+    ///
+    /// # Errors
+    /// Returns an error when SQLite cannot read Clipboard History.
+    pub fn full_text(&self, id: i64) -> Result<Option<String>, ClipboardError> {
+        self.connection
+            .query_row(
+                "SELECT text FROM clipboard_entries WHERE id = ?1 AND kind <> 'image'",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(ClipboardError::from)
+    }
+
+    /// # Errors
+    /// Returns an error when SQLite cannot delete the entry.
+    pub fn delete(&self, id: i64) -> Result<bool, ClipboardError> {
+        Ok(self.delete_where("id = ?1", params![id])? > 0)
+    }
+
+    /// Delete everything that is not pinned and return how many entries went.
+    ///
+    /// # Errors
+    /// Returns an error when SQLite cannot delete the entries.
+    pub fn clear_unpinned(&self) -> Result<usize, ClipboardError> {
+        self.delete_where("pinned = 0", params![])
+    }
+
+    /// Name an entry so it is easy to find; an empty label removes it.
+    ///
+    /// # Errors
+    /// Returns an error when SQLite cannot update the entry.
+    pub fn set_label(&self, id: i64, label: Option<&str>) -> Result<(), ClipboardError> {
+        let label = label.map(str::trim).filter(|label| !label.is_empty());
+        self.connection
+            .execute("UPDATE clipboard_entries SET label = ?1 WHERE id = ?2", params![label, id])?;
+        Ok(())
+    }
+
+    /// Swap a pinned entry with its neighbour. Returns whether it moved.
+    ///
+    /// # Errors
+    /// Returns an error when SQLite cannot reorder the pins.
+    pub fn move_pin(&self, id: i64, up: bool) -> Result<bool, ClipboardError> {
+        let mut pins: Vec<i64> = {
+            let mut statement = self.connection.prepare(
+                "SELECT id FROM clipboard_entries WHERE pinned = 1
+                 ORDER BY pin_order, last_used_at DESC, id DESC",
+            )?;
+            statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let Some(from) = pins.iter().position(|pin| *pin == id) else {
+            return Ok(false);
+        };
+        let to = if up { from.checked_sub(1) } else { Some(from + 1) };
+        let Some(to) = to.filter(|to| *to < pins.len()) else {
+            return Ok(false);
+        };
+        pins.swap(from, to);
+        let transaction = self.connection.unchecked_transaction()?;
+        for (order, pin) in pins.iter().enumerate() {
+            transaction.execute(
+                "UPDATE clipboard_entries SET pin_order = ?1 WHERE id = ?2",
+                params![sqlite_limit(order + 1), pin],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Delete rows and the image files that belonged to them.
+    fn delete_where(
+        &self,
+        condition: &str,
+        parameters: impl rusqlite::Params,
+    ) -> Result<usize, ClipboardError> {
+        let mut statement = self.connection.prepare(&format!(
+            "DELETE FROM clipboard_entries WHERE {condition} RETURNING kind, content_hash"
+        ))?;
+        let deleted = statement
+            .query_map(parameters, |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(directory) = &self.image_dir {
+            for (_, hash) in deleted.iter().filter(|(kind, _)| kind == "image") {
+                let _ = fs::remove_file(directory.join(format!("{hash}.png")));
+            }
+        }
+        Ok(deleted.len())
     }
 
     /// # Errors
@@ -238,8 +446,15 @@ impl ClipboardStore {
             return Ok(None);
         };
         let next = !current;
-        self.connection
-            .execute("UPDATE clipboard_entries SET pinned = ?1 WHERE id = ?2", params![next, id])?;
+        // New pins go last so the ones already there keep their place.
+        self.connection.execute(
+            "UPDATE clipboard_entries SET pinned = ?1,
+               pin_order = CASE WHEN ?1 THEN
+                 (SELECT COALESCE(MAX(pin_order), 0) + 1 FROM clipboard_entries WHERE pinned = 1)
+               ELSE 0 END
+             WHERE id = ?2",
+            params![next, id],
+        )?;
         Ok(Some(next))
     }
 
@@ -247,17 +462,16 @@ impl ClipboardStore {
     /// Returns an error when SQLite cannot apply retention.
     pub fn apply_retention(&self, now_millis: i64) -> Result<(), ClipboardError> {
         let cutoff = now_millis.saturating_sub(self.retention.retention_millis);
-        self.connection.execute(
-            "DELETE FROM clipboard_entries WHERE pinned = 0 AND last_used_at < ?1",
-            params![cutoff],
-        )?;
-        self.connection.execute(
-            "DELETE FROM clipboard_entries
-             WHERE id IN (
-               SELECT id FROM clipboard_entries WHERE pinned = 0
-               ORDER BY last_used_at DESC, id DESC LIMIT -1 OFFSET ?1
-             )",
+        self.delete_where("pinned = 0 AND last_used_at < ?1", params![cutoff])?;
+        self.delete_where(
+            "id IN (SELECT id FROM clipboard_entries WHERE pinned = 0
+                    ORDER BY last_used_at DESC, id DESC LIMIT -1 OFFSET ?1)",
             params![sqlite_limit(self.retention.max_unpinned)],
+        )?;
+        self.delete_where(
+            "id IN (SELECT id FROM clipboard_entries WHERE pinned = 0 AND kind = 'image'
+                    ORDER BY last_used_at DESC, id DESC LIMIT -1 OFFSET ?1)",
+            params![sqlite_limit(self.retention.max_unpinned_images)],
         )?;
         Ok(())
     }
@@ -376,6 +590,7 @@ impl ClipboardStore {
         self.connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -512;
              CREATE TABLE IF NOT EXISTS clipboard_entries (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                text TEXT NOT NULL UNIQUE,
@@ -400,6 +615,45 @@ impl ClipboardStore {
              );",
         )?;
         self.migrate_command_config()?;
+        self.migrate_clipboard_entries()?;
+        Ok(())
+    }
+
+    /// Add kinds, labels, images and pin order to databases written before 0.2.
+    fn migrate_clipboard_entries(&self) -> Result<(), ClipboardError> {
+        if self.has_column("clipboard_entries", "kind")? {
+            return Ok(());
+        }
+
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute_batch(&format!(
+            "ALTER TABLE clipboard_entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+             ALTER TABLE clipboard_entries ADD COLUMN preview TEXT NOT NULL DEFAULT '';
+             ALTER TABLE clipboard_entries ADD COLUMN char_count INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE clipboard_entries ADD COLUMN label TEXT;
+             ALTER TABLE clipboard_entries ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE clipboard_entries ADD COLUMN image_width INTEGER;
+             ALTER TABLE clipboard_entries ADD COLUMN image_height INTEGER;
+             ALTER TABLE clipboard_entries ADD COLUMN image_bytes INTEGER;
+             UPDATE clipboard_entries
+               SET preview = substr(text, 1, {LIST_TEXT_CHARS}), char_count = length(text);
+             UPDATE clipboard_entries AS entry SET pin_order = 1 + (
+               SELECT COUNT(*) FROM clipboard_entries AS other
+               WHERE other.pinned = 1 AND (other.last_used_at, other.id) > (entry.last_used_at, entry.id)
+             ) WHERE pinned = 1;"
+        ))?;
+        {
+            let mut read = transaction.prepare("SELECT id, preview FROM clipboard_entries")?;
+            let previews = read
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut write =
+                transaction.prepare("UPDATE clipboard_entries SET kind = ?1 WHERE id = ?2")?;
+            for (id, preview) in previews {
+                write.execute(params![kind_name(ClipKind::of_text(&preview)), id])?;
+            }
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -434,35 +688,9 @@ impl ClipboardStore {
     }
 }
 
-/// One-shot guard for clipboard writes generated by `EskaisRun`.
-#[derive(Debug, Default)]
-pub struct ClipboardIngestionGate {
-    suppressed_hash: Option<String>,
-}
-
-impl ClipboardIngestionGate {
-    pub fn suppress_next(&mut self, text: &str) {
-        self.suppressed_hash = Some(stable_content_hash(text));
-    }
-
-    pub fn clear_suppression(&mut self) {
-        self.suppressed_hash = None;
-    }
-
-    pub fn should_ingest(&mut self, text: &str) -> bool {
-        let hash = stable_content_hash(text);
-        if self.suppressed_hash.as_deref() == Some(hash.as_str()) {
-            self.suppressed_hash = None;
-            false
-        } else {
-            true
-        }
-    }
-}
-
 /// In-memory fuzzy index. It never touches SQLite.
 pub struct ClipboardSearch {
-    index: FuzzyIndex<ClipboardEntry>,
+    index: FuzzyIndex<Arc<ClipboardEntry>>,
 }
 
 impl ClipboardSearch {
@@ -478,14 +706,24 @@ impl ClipboardSearch {
         entries: Vec<ClipboardEntry>,
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let mut index =
-            FuzzyIndex::new(Arc::new(|entry: &ClipboardEntry| entry.text.clone()), notify);
-        index.replace_items(entries);
-        Self { index }
+        let index =
+            FuzzyIndex::new(Arc::new(|entry: &Arc<ClipboardEntry>| entry.haystack()), notify);
+        let mut search = Self { index };
+        search.replace_entries(entries);
+        search
+    }
+
+    /// Replace the history and wait for its matches, so the caller can keep its selection.
+    ///
+    /// This takes a moment. The limit, a quarter of a second, only matters on a busy machine,
+    /// where giving up early would leave another entry selected.
+    pub fn refresh_entries(&mut self, entries: Vec<ClipboardEntry>) {
+        self.replace_entries(entries);
+        self.index.settle(16);
     }
 
     pub fn replace_entries(&mut self, entries: Vec<ClipboardEntry>) {
-        self.index.replace_items(entries);
+        self.index.replace_items(entries.into_iter().map(Arc::new).collect());
     }
 
     pub fn set_query(&mut self, query: &str) {
@@ -498,36 +736,38 @@ impl ClipboardSearch {
     }
 
     #[must_use]
-    pub fn results(&self, limit: usize) -> Vec<ClipboardEntry> {
-        let mut ranked = self.index.matched(limit);
+    pub fn results(&self, limit: usize) -> Vec<Arc<ClipboardEntry>> {
+        self.results_for(ClipFilter::All, limit)
+    }
+
+    /// Matches of one type. The filter applies before the limit.
+    #[must_use]
+    pub fn results_for(&self, filter: ClipFilter, limit: usize) -> Vec<Arc<ClipboardEntry>> {
+        let mut ranked = self.index.matched(usize::MAX);
+        ranked.retain(|(_, entry)| filter.accepts(entry.kind));
 
         if self.index.query().is_empty() {
             ranked.sort_by(|(_, left), (_, right)| {
                 right
                     .pinned
                     .cmp(&left.pinned)
+                    .then_with(|| left.pin_order.cmp(&right.pin_order))
                     .then_with(|| right.last_used_at.cmp(&left.last_used_at))
                     .then_with(|| right.id.cmp(&left.id))
             });
         } else {
-            ranked.sort_by(|(left_rank, left), (right_rank, right)| {
-                let left_adjusted =
-                    left_rank.saturating_sub(usize::from(left.pinned) * PINNED_RANK_BONUS);
-                let right_adjusted =
-                    right_rank.saturating_sub(usize::from(right.pinned) * PINNED_RANK_BONUS);
-
-                left_adjusted
-                    .cmp(&right_adjusted)
-                    .then_with(|| right.pinned.cmp(&left.pinned))
-                    .then_with(|| left_rank.cmp(right_rank))
+            ranked.sort_by_key(|(rank, entry)| {
+                let adjusted = rank.saturating_sub(usize::from(entry.pinned) * PINNED_RANK_BONUS);
+                (adjusted, !entry.pinned, *rank)
             });
         }
 
+        ranked.truncate(limit);
         ranked.into_iter().map(|(_, entry)| entry).collect()
     }
 
     #[must_use]
-    pub fn search_blocking(&mut self, query: &str, limit: usize) -> Vec<ClipboardEntry> {
+    pub fn search_blocking(&mut self, query: &str, limit: usize) -> Vec<Arc<ClipboardEntry>> {
         let _ = self.index.search_blocking(query, limit);
         self.results(limit)
     }
@@ -547,9 +787,9 @@ pub fn epoch_millis() -> i64 {
     i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
-fn stable_content_hash(text: &str) -> String {
+fn stable_content_hash(bytes: &[u8]) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in text.as_bytes() {
+    for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -560,10 +800,51 @@ fn sqlite_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
+fn list_text(text: &str) -> &str {
+    text.char_indices().nth(LIST_TEXT_CHARS).map_or(text, |(end, _)| &text[..end])
+}
+
+const fn kind_name(kind: ClipKind) -> &'static str {
+    match kind {
+        ClipKind::Text => "text",
+        ClipKind::Link => "link",
+        ClipKind::Code => "code",
+        ClipKind::Color => "color",
+        ClipKind::Image => "image",
+    }
+}
+
+fn kind_from_name(name: &str) -> ClipKind {
+    match name {
+        "link" => ClipKind::Link,
+        "code" => ClipKind::Code,
+        "color" => ClipKind::Color,
+        "image" => ClipKind::Image,
+        _ => ClipKind::Text,
+    }
+}
+
+const ENTRY_COLUMNS: &str = "id, preview, content_hash, created_at, last_used_at, use_count, \
+     pinned, source_app, kind, char_count, label, pin_order, image_width, image_height, image_bytes";
+
 fn map_entry(row: &Row<'_>) -> rusqlite::Result<ClipboardEntry> {
+    let kind = kind_from_name(&row.get::<_, String>(8)?);
+    let image = match (kind, row.get(12)?, row.get(13)?) {
+        (ClipKind::Image, Some(width), Some(height)) => Some(ClipboardImage {
+            width,
+            height,
+            byte_size: row.get::<_, Option<i64>>(14)?.unwrap_or(0),
+        }),
+        _ => None,
+    };
     Ok(ClipboardEntry {
         id: row.get(0)?,
         text: row.get(1)?,
+        kind,
+        image,
+        char_count: row.get(9)?,
+        label: row.get(10)?,
+        pin_order: row.get(11)?,
         content_hash: row.get(2)?,
         created_at: row.get(3)?,
         last_used_at: row.get(4)?,
@@ -589,7 +870,12 @@ mod tests {
         ClipboardEntry {
             id,
             text: text.to_owned(),
-            content_hash: stable_content_hash(text),
+            kind: ClipKind::of_text(text),
+            image: None,
+            char_count: sqlite_limit(text.chars().count()),
+            label: None,
+            pin_order: 0,
+            content_hash: stable_content_hash(text.as_bytes()),
             created_at: last_used_at,
             last_used_at,
             use_count: 0,
@@ -655,7 +941,11 @@ mod tests {
     #[test]
     fn pinned_entries_ignore_retention() -> Result<(), ClipboardError> {
         let mut store = ClipboardStore::open_in_memory()?;
-        store.set_retention_policy(RetentionPolicy { max_unpinned: 2, retention_millis: 100 });
+        store.set_retention_policy(RetentionPolicy {
+            max_unpinned: 2,
+            retention_millis: 100,
+            ..RetentionPolicy::default()
+        });
         let old = store.ingest_text("old", None, 10)?.ok_or(ClipboardError::MissingEntry)?;
         assert_eq!(store.toggle_pinned(old.id)?, Some(true));
         let _ = store.ingest_text("one", None, 150)?;
@@ -680,14 +970,143 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn self_write_is_suppressed_once_without_consuming_on_unrelated_events() {
-        let mut gate = ClipboardIngestionGate::default();
-        gate.suppress_next("chosen text");
+    /// A directory of its own, so image files never land next to other tests.
+    fn test_dir() -> PathBuf {
+        test_path().with_extension("dir")
+    }
 
-        assert!(gate.should_ingest("unrelated user copy"));
-        assert!(!gate.should_ingest("chosen text"));
-        assert!(gate.should_ingest("chosen text"));
+    fn ids(entries: &[ClipboardEntry]) -> Vec<i64> {
+        entries.iter().map(|entry| entry.id).collect()
+    }
+
+    #[test]
+    fn long_texts_are_listed_cut_and_read_whole() -> Result<(), ClipboardError> {
+        let store = ClipboardStore::open_in_memory()?;
+        let text = "ñ".repeat(LIST_TEXT_CHARS + 5);
+        let entry = store.ingest_text(&text, None, 1)?.ok_or(ClipboardError::MissingEntry)?;
+        assert!(entry.is_truncated());
+        assert_eq!(entry.text.chars().count(), LIST_TEXT_CHARS);
+        assert_eq!(store.full_text(entry.id)?.as_deref(), Some(text.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn pins_keep_their_order_and_can_be_moved() -> Result<(), ClipboardError> {
+        let store = ClipboardStore::open_in_memory()?;
+        let mut pins = Vec::new();
+        for (index, text) in ["a", "b", "c"].into_iter().enumerate() {
+            let entry = store
+                .ingest_text(text, None, 100 + sqlite_limit(index))?
+                .ok_or(ClipboardError::MissingEntry)?;
+            let _ = store.toggle_pinned(entry.id)?;
+            pins.push(entry.id);
+        }
+        store.record_use(pins[1], 9_000)?;
+        assert_eq!(ids(&store.recent(10)?), pins, "using a pin must not move it");
+
+        assert!(store.move_pin(pins[2], true)?);
+        assert_eq!(ids(&store.recent(10)?), vec![pins[0], pins[2], pins[1]]);
+        assert!(!store.move_pin(pins[0], true)?);
+        assert!(!store.move_pin(pins[1], false)?);
+
+        let _ = store.toggle_pinned(pins[0])?;
+        assert!(!store.move_pin(pins[0], false)?, "unpinned entries have no order");
+        Ok(())
+    }
+
+    #[test]
+    fn delete_and_clear_spare_the_pins() -> Result<(), ClipboardError> {
+        let store = ClipboardStore::open_in_memory()?;
+        let kept = store.ingest_text("kept", None, 1)?.ok_or(ClipboardError::MissingEntry)?;
+        let _ = store.toggle_pinned(kept.id)?;
+        let gone = store.ingest_text("gone", None, 2)?.ok_or(ClipboardError::MissingEntry)?;
+        let _ = store.ingest_text("also gone", None, 3)?;
+        assert!(store.delete(gone.id)?);
+        assert!(!store.delete(gone.id)?);
+        assert_eq!(store.clear_unpinned()?, 1);
+        assert_eq!(ids(&store.recent(10)?), vec![kept.id]);
+        Ok(())
+    }
+
+    #[test]
+    fn labels_are_searchable_and_removable() -> Result<(), ClipboardError> {
+        let store = ClipboardStore::open_in_memory()?;
+        let entry =
+            store.ingest_text("ES91 2100 0418", None, 1)?.ok_or(ClipboardError::MissingEntry)?;
+        store.set_label(entry.id, Some("  Bank account "))?;
+        let mut search = ClipboardSearch::new(store.recent(10)?);
+        let found = search.search_blocking("bank", 10);
+        assert_eq!(found[0].label.as_deref(), Some("Bank account"));
+        store.set_label(entry.id, Some(" "))?;
+        assert_eq!(store.recent(10)?[0].label, None);
+        Ok(())
+    }
+
+    #[test]
+    fn image_files_live_and_die_with_their_entry() -> Result<(), ClipboardError> {
+        let directory = test_dir();
+        let mut store = ClipboardStore::open(directory.join("clips.db"))?;
+        store.set_retention_policy(RetentionPolicy {
+            max_unpinned_images: 1,
+            ..RetentionPolicy::default()
+        });
+        let first = store
+            .ingest_image(b"png one", (4, 3), Some("Paint"), 1_000)?
+            .ok_or(ClipboardError::MissingEntry)?;
+        let again = store
+            .ingest_image(b"png one", (4, 3), None, 2_000)?
+            .ok_or(ClipboardError::MissingEntry)?;
+        assert_eq!((first.id, again.last_used_at), (again.id, 2_000));
+        assert_eq!(again.source_app.as_deref(), Some("Paint"));
+        let first_file = store.image_path(&first).ok_or(ClipboardError::MissingEntry)?;
+        assert_eq!(fs::read(&first_file)?, b"png one");
+        assert_eq!(store.full_text(first.id)?, None);
+
+        let second = store
+            .ingest_image(b"png two", (8, 6), None, 3_000)?
+            .ok_or(ClipboardError::MissingEntry)?;
+        assert!(!first_file.exists(), "retention must remove the file too");
+        let second_file = store.image_path(&second).ok_or(ClipboardError::MissingEntry)?;
+        assert!(store.delete(second.id)?);
+        assert!(!second_file.exists());
+        drop(store);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn databases_from_0_1_gain_kinds_and_pin_order() -> Result<(), ClipboardError> {
+        let path = test_path();
+        Connection::open(&path)?.execute_batch(
+            "CREATE TABLE clipboard_entries (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL UNIQUE,
+               content_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
+               last_used_at INTEGER NOT NULL, use_count INTEGER NOT NULL DEFAULT 0,
+               pinned INTEGER NOT NULL DEFAULT 0, source_app TEXT);
+             INSERT INTO clipboard_entries
+               (text, content_hash, created_at, last_used_at, pinned) VALUES
+               ('https://rune.dev', 'x', 1, 10, 0), ('older pin', 'y', 1, 20, 1),
+               ('newer pin', 'z', 1, 30, 1);",
+        )?;
+        for _ in 0..2 {
+            let entries = ClipboardStore::open(&path)?.recent(10)?;
+            assert_eq!(ids(&entries), vec![3, 2, 1]);
+            assert_eq!(entries[2].kind, ClipKind::Link);
+            assert_eq!(entries[2].text, "https://rune.dev");
+            assert_eq!(entries[2].char_count, 16);
+        }
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn type_filter_applies_before_the_limit() {
+        let mut entries: Vec<_> =
+            (0..10).map(|id| sample(id, &format!("plain {id}"), 100 + id, false)).collect();
+        entries.push(sample(99, "https://rune.dev", 1, false));
+        let search = ClipboardSearch::new(entries);
+        let links = search.results_for(ClipFilter::Only(ClipKind::Link), 1);
+        assert_eq!(links.iter().map(|entry| entry.id).collect::<Vec<_>>(), vec![99]);
     }
 
     #[test]
@@ -804,7 +1223,7 @@ mod tests {
             let mut search = ClipboardSearch::new(entries);
             let started = Instant::now();
             let results = search.search_blocking("dck cmd", 20);
-            assert!(!results.is_empty());
+            assert_ne!(results, []);
             eprintln!(
                 "[benchmark] clipboard_search entries={size} elapsed_ms={:.3}",
                 started.elapsed().as_secs_f64() * 1_000.0

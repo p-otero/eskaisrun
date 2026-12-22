@@ -467,6 +467,7 @@ impl ApplicationStore {
         self.connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -512;
              CREATE TABLE IF NOT EXISTS applications (
                item_id TEXT PRIMARY KEY,
                name TEXT NOT NULL,
@@ -717,7 +718,7 @@ mod tests {
 
         let outcome = store.apply_discovery(&[])?;
         assert_eq!(outcome.removed, 2);
-        assert!(store.entries()?.is_empty());
+        assert_eq!(store.entries()?, []);
         Ok(())
     }
 

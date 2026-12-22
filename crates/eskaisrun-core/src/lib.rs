@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+pub mod clipboard;
+
 /// Identifies the high-level source of a launcher result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -365,6 +367,12 @@ impl LauncherState {
             self.mode = LauncherMode::Search;
             self.selected_action = 0;
         }
+    }
+
+    /// Select a result directly, as a mouse click or a refreshed list does.
+    pub fn select_result(&mut self, index: usize, result_count: usize) {
+        self.selected_result = index;
+        self.clamp_result_selection(result_count);
     }
 
     /// Keep the selection inside the currently visible result range.

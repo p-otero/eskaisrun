@@ -1,10 +1,19 @@
 [CmdletBinding()]
 param(
-    [string]$Toolchain = "stable"
+    # Defaults to the version pinned in rust-toolchain.toml.
+    [string]$Toolchain
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($Toolchain)) {
+    $toolchainFile = Join-Path $PSScriptRoot "..\rust-toolchain.toml"
+    if ((Get-Content -Raw -LiteralPath $toolchainFile) -notmatch '(?m)^channel\s*=\s*"([^"]+)"') {
+        throw "No toolchain channel found in $toolchainFile."
+    }
+    $Toolchain = $Matches[1]
+}
 
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 $rustup = Join-Path $cargoBin "rustup.exe"
@@ -34,7 +43,6 @@ if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_PATH)) {
 & $rustup set profile minimal
 & $rustup toolchain install $Toolchain
 & $rustup component add --toolchain $Toolchain clippy rustfmt
-& $rustup default $Toolchain
 
 if ($LASTEXITCODE -ne 0) {
     throw "Rust toolchain setup failed with exit code $LASTEXITCODE."

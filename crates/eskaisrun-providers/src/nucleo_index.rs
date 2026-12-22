@@ -33,10 +33,11 @@ impl<T: Send + Sync + 'static> FuzzyIndex<T> {
         }
     }
 
+    /// The previous matches stay visible until the new ones are ready.
     pub fn replace_items(&mut self, items: Vec<T>) {
         let query = self.query.clone();
         let key = Arc::clone(&self.key);
-        self.matcher.restart(true);
+        self.matcher.restart(false);
         let injector = self.matcher.injector();
         for item in items {
             injector.push(item, |item, columns| {
@@ -114,7 +115,7 @@ mod tests {
     fn fuzzy_matching_reuses_one_engine_for_any_item_type() {
         let mut index = index(vec!["docker compose".to_owned(), "documentation".to_owned()]);
         let matches = index.search_blocking("dc", 10);
-        assert!(!matches.is_empty());
+        assert_ne!(matches, []);
         assert_eq!(matches[0].1, "docker compose");
     }
 

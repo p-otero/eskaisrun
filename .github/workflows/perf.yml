@@ -1,9 +1,12 @@
 name: Performance validation
 
+# Started by hand: it makes two release builds, which is a lot of paid minutes for every push.
 on:
-  pull_request:
-    types: [ready_for_review, synchronize]
   workflow_dispatch:
+    inputs:
+      base:
+        description: Branch, tag or commit to compare with
+        default: main
 
 permissions:
   contents: read
@@ -14,27 +17,23 @@ concurrency:
 
 jobs:
   performance:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: Native performance review
-    runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 15
+    runs-on: windows-latest
+    timeout-minutes: 60
 
     defaults:
       run:
         shell: powershell
 
+    env:
+      BASE_REF: ${{ inputs.base }}
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-
-      - name: Prepare persistent local state
-        run: |
-          $stateRoot = Join-Path $env:LOCALAPPDATA "EskaisRun"
-          $target = Join-Path $stateRoot "cargo-target-actions"
-          New-Item -ItemType Directory -Force -Path $target | Out-Null
-          "CARGO_TARGET_DIR=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CARGO_TERM_COLOR=always" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Ensure Rust toolchain
         run: ./scripts/ensure-rust-toolchain.ps1
@@ -132,8 +131,7 @@ jobs:
               exit $exitCode
           }
 
-      - name: Measure main baseline
-        if: github.event_name == 'pull_request'
+      - name: Measure the baseline
         run: |
           $baselineDir = Join-Path $env:RUNNER_TEMP "eskaisrun-perf-main-$env:GITHUB_RUN_ID"
           $baselineTarget = Join-Path $env:RUNNER_TEMP "eskaisrun-perf-main-target-$env:GITHUB_RUN_ID"
@@ -145,9 +143,8 @@ jobs:
               Remove-Item -LiteralPath $baselineTarget -Recurse -Force
           }
 
-          $refspec = "$($env:GITHUB_BASE_REF):refs/remotes/origin/$($env:GITHUB_BASE_REF)"
-          git fetch origin $refspec --depth=1
-          git worktree add --detach $baselineDir "origin/$env:GITHUB_BASE_REF"
+          git fetch origin $env:BASE_REF
+          git worktree add --detach $baselineDir FETCH_HEAD
           try {
               $env:CARGO_TARGET_DIR = $baselineTarget
               Push-Location $baselineDir
@@ -173,7 +170,6 @@ jobs:
           }
 
       - name: Summarize performance delta
-        if: github.event_name == 'pull_request'
         run: |
           function Get-ReportValue($Report, [string]$Path) {
               $value = $Report
@@ -193,7 +189,7 @@ jobs:
           $main = Get-Content "artifacts/perf/main/perf.json" -Raw | ConvertFrom-Json
 
           $delta = [ordered]@{
-              base_ref = $env:GITHUB_BASE_REF
+              base_ref = $env:BASE_REF
               head_sha = $env:GITHUB_SHA
               working_set_avg_delta_mb = [Math]::Round(
                   [double](Get-ReportValue $head 'idle.working_set_avg_mb') -
@@ -228,7 +224,7 @@ jobs:
 
       - name: Upload performance evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: perf-${{ github.run_id }}
           path: artifacts/perf

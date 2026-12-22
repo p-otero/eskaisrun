@@ -1,40 +1,44 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs,
+    io::{BufReader, Cursor},
     sync::{
         Arc,
         atomic::{AtomicIsize, Ordering},
         mpsc,
     },
     thread,
+    time::Duration,
 };
 
-use async_channel::{Receiver, Sender};
 use eskaisrun_core::{
     BUILTIN_COMMANDS, CommandId, CommandTarget, LauncherViewId, RootItemKey, RootItemKind,
     hotkey_slot,
 };
-use eskaisrun_providers::applications::{
-    ApplicationEntry, ApplicationStore, HotkeyUpdate, LaunchTarget, icon_cache_file,
-    should_refresh_index,
-};
-#[cfg(target_os = "windows")]
-use eskaisrun_providers::applications::{ApplicationPackaging, DiscoveredApplication};
-use eskaisrun_providers::clipboard::{
-    ClipboardEntry, ClipboardError, ClipboardIngestionGate, ClipboardStore, CommandState,
-    StoredCommandHotkey, epoch_millis,
-};
-use gpui_kit::{Global, RenderImage};
-use image::{Frame, ImageFormat};
-
-#[cfg(target_os = "windows")]
-use eskaisrun_platform::windows::tray::Tray;
-#[cfg(target_os = "windows")]
 use eskaisrun_platform::windows::{
-    ClipboardListener, HotkeyRegistry, LauncherHotkeyBinding, foreground_window, hide_window,
-    show_window, toggle_window,
+    HotkeyRegistry, LauncherHotkeyBinding,
+    clipboard::{
+        ClipboardCapture, ClipboardContent, ClipboardListener, ClipboardWrite,
+        restore_foreground_and_paste, write_clipboard,
+    },
+    foreground_window,
+    tray::Tray,
 };
+use eskaisrun_providers::{
+    applications::{
+        ApplicationEntry, ApplicationPackaging, ApplicationStore, DiscoveredApplication,
+        HotkeyUpdate, LaunchTarget, icon_cache_file, should_refresh_index,
+    },
+    clipboard::{ClipboardEntry, ClipboardStore, CommandState, StoredCommandHotkey, epoch_millis},
+    clipboard_image::{decode_scaled, dib_to_png, png_size, png_to_dib},
+};
+use rune::Pixels;
 
+/// Longest text shown in the preview pane; the rest is still pasted and copied.
+pub const PREVIEW_TEXT_CHARS: usize = 20_000;
+/// Application icons are drawn at 24 points, so this covers a 200% display.
+const ICON_PIXELS: u32 = 48;
+const ICON_BATCH_WINDOW: Duration = Duration::from_millis(120);
 const SNAPSHOT_LIMIT: usize = 10_000;
 const LAUNCHER_HOTKEY_SLOT: &str = "launcher";
 const DEFAULT_INDEX_TTL_MILLIS: i64 = 24 * 60 * 60 * 1_000;
@@ -45,13 +49,24 @@ const FORCE_REFRESH_ENV: &str = "ESKAISRUN_FORCE_APP_INDEX_REFRESH";
 pub enum AppEvent {
     ClipboardSnapshot(Vec<ClipboardEntry>),
     ApplicationSnapshot(Vec<ApplicationEntry>),
-    ApplicationIcon { item_id: String, image: Arc<RenderImage> },
+    ApplicationIcon { item_id: String, image: Pixels },
     IconsResolved { item_ids: Vec<String> },
     CommandState { command: CommandId, state: CommandState },
+    ClipboardPreview { id: i64, preview: ClipPreview },
+    ToggleRoot { previous_foreground: Option<isize> },
     ActivateRoot { previous_foreground: Option<isize> },
     ActivateView { view: LauncherViewId, previous_foreground: Option<isize> },
+    Hide,
     Quit,
     Status(String),
+}
+
+/// Content of the preview pane for one clipboard entry.
+#[derive(Clone)]
+pub enum ClipPreview {
+    Text(String),
+    Image(Pixels),
+    Failed(String),
 }
 
 impl std::fmt::Debug for AppEvent {
@@ -74,6 +89,13 @@ impl std::fmt::Debug for AppEvent {
                 .field("command", command)
                 .field("state", state)
                 .finish(),
+            Self::ClipboardPreview { id, .. } => {
+                f.debug_struct("ClipboardPreview").field("id", id).finish_non_exhaustive()
+            }
+            Self::ToggleRoot { previous_foreground } => f
+                .debug_struct("ToggleRoot")
+                .field("previous_foreground", previous_foreground)
+                .finish(),
             Self::ActivateRoot { previous_foreground } => f
                 .debug_struct("ActivateRoot")
                 .field("previous_foreground", previous_foreground)
@@ -83,9 +105,28 @@ impl std::fmt::Debug for AppEvent {
                 .field("view", view)
                 .field("previous_foreground", previous_foreground)
                 .finish(),
+            Self::Hide => f.write_str("Hide"),
             Self::Quit => f.write_str("Quit"),
             Self::Status(status) => f.debug_tuple("Status").field(status).finish(),
         }
+    }
+}
+
+/// Delivers events to the launcher from any thread, in order and without blocking.
+#[derive(Clone)]
+pub struct EventSink(Arc<dyn Fn(AppEvent) + Send + Sync>);
+
+impl EventSink {
+    pub fn new(deliver: impl Fn(AppEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(deliver))
+    }
+
+    pub fn send(&self, event: AppEvent) {
+        (self.0)(event);
+    }
+
+    pub fn status(&self, status: impl Into<String>) {
+        self.send(AppEvent::Status(status.into()));
     }
 }
 
@@ -98,15 +139,19 @@ pub struct LoadedApplicationHotkey {
 }
 
 #[derive(Debug)]
-enum WorkerCommand {
-    Ingest(String),
+pub enum WorkerCommand {
+    Ingest(ClipboardCapture),
     TogglePin(i64),
-    RecordUse(i64),
+    MovePin { id: i64, up: bool },
+    SetLabel { id: i64, label: Option<String> },
+    Delete(i64),
+    ClearUnpinned,
+    Copy(i64),
+    Paste { id: i64, launcher: isize, target: isize },
+    LoadPreview { id: i64, bounds: (u32, u32) },
     SaveCommandHotkey { command: CommandId, hotkey: Option<StoredCommandHotkey> },
     SaveAlias { command: CommandId, alias: Option<String> },
     RecordCommandUse(CommandId),
-    SuppressNext { text: String, ack: mpsc::SyncSender<()> },
-    ClearSuppression,
 }
 
 #[derive(Clone)]
@@ -115,46 +160,58 @@ pub struct ClipboardWorker {
 }
 
 impl ClipboardWorker {
-    pub fn ingest(&self, text: String) {
-        let _ = self.sender.send(WorkerCommand::Ingest(text));
+    fn send(&self, command: WorkerCommand) {
+        let _ = self.sender.send(command);
+    }
+
+    pub fn ingest(&self, capture: ClipboardCapture) {
+        self.send(WorkerCommand::Ingest(capture));
     }
 
     pub fn toggle_pin(&self, id: i64) {
-        let _ = self.sender.send(WorkerCommand::TogglePin(id));
+        self.send(WorkerCommand::TogglePin(id));
     }
 
-    pub fn record_use(&self, id: i64) {
-        let _ = self.sender.send(WorkerCommand::RecordUse(id));
+    pub fn move_pin(&self, id: i64, up: bool) {
+        self.send(WorkerCommand::MovePin { id, up });
+    }
+
+    pub fn set_label(&self, id: i64, label: Option<String>) {
+        self.send(WorkerCommand::SetLabel { id, label });
+    }
+
+    pub fn delete(&self, id: i64) {
+        self.send(WorkerCommand::Delete(id));
+    }
+
+    pub fn clear_unpinned(&self) {
+        self.send(WorkerCommand::ClearUnpinned);
+    }
+
+    pub fn copy(&self, id: i64) {
+        self.send(WorkerCommand::Copy(id));
+    }
+
+    /// Copy the entry and paste it into `target` once the launcher window is hidden.
+    pub fn paste(&self, id: i64, launcher: isize, target: isize) {
+        self.send(WorkerCommand::Paste { id, launcher, target });
+    }
+
+    /// Load the full text or the image, scaled down to fit `bounds` pixels.
+    pub fn load_preview(&self, id: i64, bounds: (u32, u32)) {
+        self.send(WorkerCommand::LoadPreview { id, bounds });
     }
 
     pub fn save_command_hotkey(&self, command: CommandId, hotkey: Option<StoredCommandHotkey>) {
-        let _ = self.sender.send(WorkerCommand::SaveCommandHotkey { command, hotkey });
+        self.send(WorkerCommand::SaveCommandHotkey { command, hotkey });
     }
 
     pub fn save_alias(&self, command: CommandId, alias: Option<String>) {
-        let _ = self.sender.send(WorkerCommand::SaveAlias { command, alias });
+        self.send(WorkerCommand::SaveAlias { command, alias });
     }
 
     pub fn record_command_use(&self, command: CommandId) {
-        let _ = self.sender.send(WorkerCommand::RecordCommandUse(command));
-    }
-
-    /// Arm self-write suppression before `EskaisRun` writes to the native clipboard.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the worker is unavailable or cannot acknowledge the
-    /// suppression barrier.
-    pub fn suppress_next(&self, text: &str) -> Result<(), String> {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(0);
-        self.sender
-            .send(WorkerCommand::SuppressNext { text: text.to_owned(), ack: ack_tx })
-            .map_err(|error| error.to_string())?;
-        ack_rx.recv().map_err(|error| error.to_string())
-    }
-
-    pub fn clear_suppression(&self) {
-        let _ = self.sender.send(WorkerCommand::ClearSuppression);
+        self.send(WorkerCommand::RecordCommandUse(command));
     }
 }
 
@@ -164,7 +221,7 @@ pub struct ClipboardStartup {
     pub worker: ClipboardWorker,
 }
 
-pub fn start_clipboard_worker(ui_events: Sender<AppEvent>) -> Result<ClipboardStartup, String> {
+pub fn start_clipboard_worker(ui_events: EventSink) -> Result<ClipboardStartup, String> {
     let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<
         Result<(Vec<ClipboardEntry>, Vec<(CommandId, CommandState)>), String>,
@@ -190,60 +247,9 @@ pub fn start_clipboard_worker(ui_events: Sender<AppEvent>) -> Result<ClipboardSt
                 return;
             }
 
-            let mut ingestion_gate = ClipboardIngestionGate::default();
             while let Ok(command) = command_rx.recv() {
-                match command {
-                    WorkerCommand::Ingest(text) => {
-                        if ingestion_gate.should_ingest(&text) {
-                            match store.ingest_text(&text, None, epoch_millis()) {
-                                Ok(Some(_)) => publish_snapshot(&store, &ui_events),
-                                Ok(None) => {}
-                                Err(error) => publish_error(&ui_events, &error),
-                            }
-                        }
-                    }
-                    WorkerCommand::TogglePin(id) => match store.toggle_pinned(id) {
-                        Ok(Some(_)) => publish_snapshot(&store, &ui_events),
-                        Ok(None) => {
-                            publish_status(&ui_events, "Clipboard item no longer exists");
-                        }
-                        Err(error) => publish_error(&ui_events, &error),
-                    },
-                    WorkerCommand::RecordUse(id) => {
-                        if let Err(error) = store.record_use(id, epoch_millis()) {
-                            publish_error(&ui_events, &error);
-                        } else {
-                            publish_snapshot(&store, &ui_events);
-                        }
-                    }
-                    WorkerCommand::SaveCommandHotkey { command, hotkey } => {
-                        let result = match hotkey {
-                            Some(hotkey) => store.save_command_hotkey(command, &hotkey),
-                            None => store.clear_command_hotkey(command),
-                        };
-                        if let Err(error) = result {
-                            publish_error(&ui_events, &error);
-                        }
-                    }
-                    WorkerCommand::SaveAlias { command, alias } => {
-                        if let Err(error) = store.save_command_alias(command, alias.as_deref()) {
-                            publish_error(&ui_events, &error);
-                        } else {
-                            publish_command_state(&store, &ui_events, command);
-                        }
-                    }
-                    WorkerCommand::RecordCommandUse(command) => {
-                        if let Err(error) = store.record_command_use(command, epoch_millis()) {
-                            publish_error(&ui_events, &error);
-                        } else {
-                            publish_command_state(&store, &ui_events, command);
-                        }
-                    }
-                    WorkerCommand::SuppressNext { text, ack } => {
-                        ingestion_gate.suppress_next(&text);
-                        let _ = ack.send(());
-                    }
-                    WorkerCommand::ClearSuppression => ingestion_gate.clear_suppression(),
+                if let Err(error) = run_clipboard_command(&store, &ui_events, command) {
+                    ui_events.status(error);
                 }
             }
         })
@@ -254,6 +260,137 @@ pub fn start_clipboard_worker(ui_events: Sender<AppEvent>) -> Result<ClipboardSt
     Ok(ClipboardStartup { entries, command_states, worker: ClipboardWorker { sender: command_tx } })
 }
 
+fn run_clipboard_command(
+    store: &ClipboardStore,
+    ui_events: &EventSink,
+    command: WorkerCommand,
+) -> Result<(), String> {
+    match command {
+        WorkerCommand::Ingest(capture) => {
+            if !ingest(store, capture)? {
+                return Ok(());
+            }
+        }
+        WorkerCommand::TogglePin(id) => {
+            if store.toggle_pinned(id).map_err(text)?.is_none() {
+                return Err("Clipboard item no longer exists".to_owned());
+            }
+        }
+        WorkerCommand::MovePin { id, up } => {
+            if !store.move_pin(id, up).map_err(text)? {
+                return Ok(());
+            }
+        }
+        WorkerCommand::SetLabel { id, label } => {
+            store.set_label(id, label.as_deref()).map_err(text)?;
+        }
+        WorkerCommand::Delete(id) => {
+            store.delete(id).map_err(text)?;
+        }
+        WorkerCommand::ClearUnpinned => {
+            let count = store.clear_unpinned().map_err(text)?;
+            ui_events.status(format!("Deleted {count} unpinned items"));
+        }
+        WorkerCommand::Copy(id) => {
+            copy_entry(store, id)?;
+            ui_events.status("Copied");
+        }
+        WorkerCommand::Paste { id, launcher, target } => {
+            copy_entry(store, id)?;
+            restore_foreground_and_paste(launcher, target)
+                .map_err(|error| format!("Paste failed: {error}. It is on the clipboard"))?;
+        }
+        WorkerCommand::LoadPreview { id, bounds } => {
+            let preview = load_preview(store, id, bounds).unwrap_or_else(ClipPreview::Failed);
+            ui_events.send(AppEvent::ClipboardPreview { id, preview });
+            return Ok(());
+        }
+        WorkerCommand::SaveCommandHotkey { command, hotkey } => {
+            return match hotkey {
+                Some(hotkey) => store.save_command_hotkey(command, &hotkey),
+                None => store.clear_command_hotkey(command),
+            }
+            .map_err(text);
+        }
+        WorkerCommand::SaveAlias { command, alias } => {
+            store.save_command_alias(command, alias.as_deref()).map_err(text)?;
+            return publish_command_state(store, ui_events, command);
+        }
+        WorkerCommand::RecordCommandUse(command) => {
+            store.record_command_use(command, epoch_millis()).map_err(text)?;
+            return publish_command_state(store, ui_events, command);
+        }
+    }
+
+    let entries = store.recent(SNAPSHOT_LIMIT).map_err(text)?;
+    ui_events.send(AppEvent::ClipboardSnapshot(entries));
+    Ok(())
+}
+
+/// Store a copy. Returns whether the history changed.
+fn ingest(store: &ClipboardStore, capture: ClipboardCapture) -> Result<bool, String> {
+    let source = capture.source_app.as_deref();
+    let now = epoch_millis();
+    let (png, size) = match capture.content {
+        ClipboardContent::Text(copied) => {
+            return Ok(store.ingest_text(&copied, source, now).map_err(text)?.is_some());
+        }
+        ClipboardContent::Png(png) => {
+            let size = png_size(&png)?;
+            (png, size)
+        }
+        ClipboardContent::Dib(dib) => dib_to_png(&dib)?,
+    };
+    Ok(store.ingest_image(&png, size, source, now).map_err(text)?.is_some())
+}
+
+fn copy_entry(store: &ClipboardStore, id: i64) -> Result<(), String> {
+    let missing = || "Clipboard item no longer exists".to_owned();
+    let entry = store.entry(id).map_err(text)?.ok_or_else(missing)?;
+    if let Some(path) = store.image_path(&entry) {
+        let png = fs::read(path).map_err(text)?;
+        write_clipboard(ClipboardWrite::Image { png: &png, dib: &png_to_dib(&png)? })?;
+    } else {
+        let full = store.full_text(id).map_err(text)?.ok_or_else(missing)?;
+        write_clipboard(ClipboardWrite::Text(&full))?;
+    }
+    store.record_use(id, epoch_millis()).map_err(text)
+}
+
+fn load_preview(
+    store: &ClipboardStore,
+    id: i64,
+    bounds: (u32, u32),
+) -> Result<ClipPreview, String> {
+    let missing = || "This item no longer exists".to_owned();
+    let entry = store.entry(id).map_err(text)?.ok_or_else(missing)?;
+    if let Some(path) = store.image_path(&entry) {
+        let file = fs::File::open(path).map_err(text)?;
+        let image = decode_scaled(BufReader::new(file), bounds)?;
+        return Ok(ClipPreview::Image(Pixels::from_rgba(image.width, image.height, image.pixels)));
+    }
+    let mut full = store.full_text(id).map_err(text)?.ok_or_else(missing)?;
+    if let Some((end, _)) = full.char_indices().nth(PREVIEW_TEXT_CHARS) {
+        full.truncate(end);
+        full.shrink_to_fit();
+    }
+    Ok(ClipPreview::Text(full))
+}
+
+fn publish_command_state(
+    store: &ClipboardStore,
+    ui_events: &EventSink,
+    command: CommandId,
+) -> Result<(), String> {
+    let state = store.command_state(command).map_err(text)?;
+    ui_events.send(AppEvent::CommandState { command, state });
+    Ok(())
+}
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
 /// One lazily requested application icon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconRequestSpec {
@@ -262,7 +399,7 @@ pub struct IconRequestSpec {
 }
 
 #[derive(Debug)]
-enum ApplicationCommand {
+pub enum ApplicationCommand {
     RecordUse(String),
     SetAlias { item_id: String, alias: Option<String> },
     SetHotkey { item_id: String, hotkey: Option<StoredCommandHotkey> },
@@ -306,9 +443,7 @@ pub struct ApplicationStartup {
 /// The cached index is served immediately so first render is never blocked. Windows
 /// discovery only runs when the cached index is missing or older than the TTL; icons are
 /// requested lazily for the rows the launcher actually shows.
-pub fn start_applications_worker(
-    ui_events: Sender<AppEvent>,
-) -> Result<ApplicationStartup, String> {
+pub fn start_applications_worker(ui_events: EventSink) -> Result<ApplicationStartup, String> {
     let (command_tx, command_rx) = mpsc::channel::<ApplicationCommand>();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<
         Result<(Vec<ApplicationEntry>, Vec<LoadedApplicationHotkey>), String>,
@@ -348,10 +483,9 @@ pub fn start_applications_worker(
                         icon_resolver = IconResolverSlot::default();
                     }
                     Err(error) => {
-                        publish_status(
-                            &ui_events,
-                            format!("Application index refresh failed; using cache: {error}"),
-                        );
+                        ui_events.status(format!(
+                            "Application index refresh failed; using cache: {error}"
+                        ));
                     }
                 }
                 let applications = store.entries().map_or(0, |entries| entries.len());
@@ -364,11 +498,12 @@ pub fn start_applications_worker(
                 eprintln!("[perf] app_index_cache_hit age_ms={}", now.saturating_sub(refreshed_at));
             }
 
-            while let Ok(command) = command_rx.recv() {
+            let mut queued = VecDeque::new();
+            while let Some(command) = queued.pop_front().or_else(|| command_rx.recv().ok()) {
                 match command {
                     ApplicationCommand::RecordUse(item_id) => {
                         if let Err(error) = store.record_use(&item_id, epoch_millis()) {
-                            publish_status(&ui_events, error.to_string());
+                            ui_events.status(error.to_string());
                         } else {
                             publish_entries(&store, &ui_events);
                         }
@@ -377,21 +512,29 @@ pub fn start_applications_worker(
                         match store.set_alias(&item_id, alias.as_deref()) {
                             Ok(true) => publish_entries(&store, &ui_events),
                             Ok(false) => {}
-                            Err(error) => publish_status(&ui_events, error.to_string()),
+                            Err(error) => ui_events.status(error.to_string()),
                         }
                     }
                     ApplicationCommand::SetHotkey { item_id, hotkey } => {
                         match store.set_hotkey(&item_id, hotkey.as_ref()) {
                             Ok(HotkeyUpdate::Applied) => publish_entries(&store, &ui_events),
                             Ok(HotkeyUpdate::UnknownItem) => {}
-                            Ok(HotkeyUpdate::Conflict { other_item_id }) => publish_status(
-                                &ui_events,
-                                format!("Shortcut already belongs to {other_item_id}"),
-                            ),
-                            Err(error) => publish_status(&ui_events, error.to_string()),
+                            Ok(HotkeyUpdate::Conflict { other_item_id }) => ui_events
+                                .status(format!("Shortcut already belongs to {other_item_id}")),
+                            Err(error) => ui_events.status(error.to_string()),
                         }
                     }
-                    ApplicationCommand::RequestIcons(requests) => {
+                    ApplicationCommand::RequestIcons(mut requests) => {
+                        // Typing asks for icons on every key; resolve them in one batch.
+                        while let Ok(next) = command_rx.recv_timeout(ICON_BATCH_WINDOW) {
+                            match next {
+                                ApplicationCommand::RequestIcons(more) => requests.extend(more),
+                                other => {
+                                    queued.push_back(other);
+                                    break;
+                                }
+                            }
+                        }
                         handle_icon_requests(&store, &requests, &ui_events, &mut icon_resolver);
                     }
                 }
@@ -429,25 +572,16 @@ fn loaded_hotkeys(entries: &[ApplicationEntry]) -> Vec<LoadedApplicationHotkey> 
 }
 
 fn refresh_application_index(store: &mut ApplicationStore) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        let discovered = eskaisrun_platform::windows::apps::discover_installed_applications()?;
-        if discovered.is_empty() {
-            return Err("Windows discovery returned no applications".to_owned());
-        }
-        let discovered: Vec<DiscoveredApplication> =
-            discovered.into_iter().map(map_discovered).collect();
-        store.apply_discovery(&discovered).map_err(|error| error.to_string())?;
-        Ok(())
+    let discovered = eskaisrun_platform::windows::apps::discover_installed_applications()?;
+    if discovered.is_empty() {
+        return Err("Windows discovery returned no applications".to_owned());
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = store;
-        Ok(())
-    }
+    let discovered: Vec<DiscoveredApplication> =
+        discovered.into_iter().map(map_discovered).collect();
+    store.apply_discovery(&discovered).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
-#[cfg(target_os = "windows")]
 fn map_discovered(
     application: eskaisrun_platform::windows::apps::InstalledApplication,
 ) -> DiscoveredApplication {
@@ -478,18 +612,13 @@ fn map_discovered(
 /// The resolver holds the `AppsFolder` enumeration and the COM apartment, so
 /// successive batches do not walk the namespace again. It is rebuilt after the
 /// application index is refreshed so newly installed applications are picked up.
-#[cfg(target_os = "windows")]
 #[derive(Default)]
 struct IconResolverSlot(Option<eskaisrun_platform::windows::apps::ApplicationIconResolver>);
-
-#[cfg(not(target_os = "windows"))]
-#[derive(Default)]
-struct IconResolverSlot;
 
 fn handle_icon_requests(
     store: &ApplicationStore,
     requests: &[IconRequestSpec],
-    ui_events: &Sender<AppEvent>,
+    ui_events: &EventSink,
     resolver: &mut IconResolverSlot,
 ) {
     let started = std::time::Instant::now();
@@ -527,60 +656,53 @@ fn handle_icon_requests(
     }
 
     if !missing.is_empty() {
-        #[cfg(target_os = "windows")]
-        {
-            use eskaisrun_platform::windows::apps::{
-                ApplicationIconResolver, ApplicationTarget, IconRequest,
-            };
+        use eskaisrun_platform::windows::apps::{
+            ApplicationIconResolver, ApplicationTarget, IconRequest,
+        };
 
-            let shell_started = std::time::Instant::now();
-            let platform_requests: Vec<IconRequest> = missing
-                .iter()
-                .map(|request| IconRequest {
-                    item_id: request.item_id.clone(),
-                    target: if request.target.is_aumid {
-                        ApplicationTarget::Aumid(request.target.value.clone())
-                    } else {
-                        ApplicationTarget::Executable(request.target.value.clone())
-                    },
-                })
-                .collect();
-            if resolver.0.is_none() {
-                match ApplicationIconResolver::resolve() {
-                    Ok(icon_resolver) => resolver.0 = Some(icon_resolver),
-                    Err(error) => publish_status(ui_events, error),
-                }
+        let shell_started = std::time::Instant::now();
+        let platform_requests: Vec<IconRequest> = missing
+            .iter()
+            .map(|request| IconRequest {
+                item_id: request.item_id.clone(),
+                target: if request.target.is_aumid {
+                    ApplicationTarget::Aumid(request.target.value.clone())
+                } else {
+                    ApplicationTarget::Executable(request.target.value.clone())
+                },
+            })
+            .collect();
+        if resolver.0.is_none() {
+            match ApplicationIconResolver::resolve() {
+                Ok(icon_resolver) => resolver.0 = Some(icon_resolver),
+                Err(error) => ui_events.status(error),
             }
-            match resolver.0.as_ref().map(|resolved| resolved.extract_icons(&platform_requests)) {
-                Some(Ok(icons)) => {
-                    for icon in icons {
-                        if !publish_icon(&icon.item_id, &icon.png, ui_events) {
-                            continue;
+        }
+        match resolver.0.as_ref().map(|resolved| resolved.extract_icons(&platform_requests)) {
+            Some(Ok(icons)) => {
+                for icon in icons {
+                    if !publish_icon(&icon.item_id, &icon.png, ui_events) {
+                        continue;
+                    }
+                    if let Ok(Some(entry)) = store.entry(&icon.item_id)
+                        && let Ok(path) = icon_cache_file(&entry.item_id, &entry.name)
+                    {
+                        if let Some(parent) = path.parent() {
+                            let _ = fs::create_dir_all(parent);
                         }
-                        if let Ok(Some(entry)) = store.entry(&icon.item_id)
-                            && let Ok(path) = icon_cache_file(&entry.item_id, &entry.name)
-                        {
-                            if let Some(parent) = path.parent() {
-                                let _ = fs::create_dir_all(parent);
-                            }
-                            let _ = fs::write(&path, &icon.png);
-                        }
+                        let _ = fs::write(&path, &icon.png);
                     }
                 }
-                Some(Err(error)) => publish_status(ui_events, error),
-                None => {}
             }
-            shell_millis = shell_started.elapsed().as_secs_f64() * 1_000.0;
+            Some(Err(error)) => ui_events.status(error),
+            None => {}
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (missing, ui_events, resolver);
-        }
+        shell_millis = shell_started.elapsed().as_secs_f64() * 1_000.0;
     }
 
     // The Shell can fail to produce an icon for a request; the launcher still has to
     // stop treating it as pending so a later refresh can retry it.
-    publish(ui_events, AppEvent::IconsResolved { item_ids: requested });
+    ui_events.send(AppEvent::IconsResolved { item_ids: requested });
 
     eprintln!(
         "[perf] icon_batch requested={} cached={cached} shell_ms={shell_millis:.3} batch_ms={:.3}",
@@ -589,55 +711,22 @@ fn handle_icon_requests(
     );
 }
 
-fn decode_icon(png: &[u8]) -> Option<Arc<RenderImage>> {
-    let decoded = image::load_from_memory_with_format(png, ImageFormat::Png).ok()?;
-    let mut rgba = decoded.to_rgba8();
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new([Frame::new(rgba)])))
-}
-
-fn publish_icon(item_id: &str, png: &[u8], ui_events: &Sender<AppEvent>) -> bool {
-    let Some(image) = decode_icon(png) else {
+fn publish_icon(item_id: &str, png: &[u8], ui_events: &EventSink) -> bool {
+    let Ok(icon) = decode_scaled(Cursor::new(png), (ICON_PIXELS, ICON_PIXELS)) else {
         return false;
     };
-    publish(ui_events, AppEvent::ApplicationIcon { item_id: item_id.to_owned(), image });
+    ui_events.send(AppEvent::ApplicationIcon {
+        item_id: item_id.to_owned(),
+        image: Pixels::from_rgba(icon.width, icon.height, icon.pixels),
+    });
     true
 }
 
-fn publish_entries(store: &ApplicationStore, ui_events: &Sender<AppEvent>) {
+fn publish_entries(store: &ApplicationStore, ui_events: &EventSink) {
     match store.entries() {
-        Ok(entries) => publish(ui_events, AppEvent::ApplicationSnapshot(entries)),
-        Err(error) => publish_status(ui_events, error.to_string()),
+        Ok(entries) => ui_events.send(AppEvent::ApplicationSnapshot(entries)),
+        Err(error) => ui_events.status(error.to_string()),
     }
-}
-
-fn publish_snapshot(store: &ClipboardStore, ui_events: &Sender<AppEvent>) {
-    match store.recent(SNAPSHOT_LIMIT) {
-        Ok(entries) => publish(ui_events, AppEvent::ClipboardSnapshot(entries)),
-        Err(error) => publish_error(ui_events, &error),
-    }
-}
-
-fn publish_command_state(store: &ClipboardStore, ui_events: &Sender<AppEvent>, command: CommandId) {
-    match store.command_state(command) {
-        Ok(state) => publish(ui_events, AppEvent::CommandState { command, state }),
-        Err(error) => publish_error(ui_events, &error),
-    }
-}
-
-/// Deliver a worker event without dropping it when the UI channel is full.
-fn publish(ui_events: &Sender<AppEvent>, event: AppEvent) {
-    let _ = ui_events.send_blocking(event);
-}
-
-fn publish_status(ui_events: &Sender<AppEvent>, status: impl Into<String>) {
-    let _ = ui_events.try_send(AppEvent::Status(status.into()));
-}
-
-fn publish_error(ui_events: &Sender<AppEvent>, error: &ClipboardError) {
-    publish_status(ui_events, error.to_string());
 }
 
 /// What a registered global shortcut should do.
@@ -688,20 +777,12 @@ fn command_from_key(key: &RootItemKey) -> Option<CommandId> {
 /// # Errors
 /// Returns an error when the platform cannot activate the application.
 pub fn launch_target(target: &LaunchTarget) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        let platform = platform_target(target);
-        eskaisrun_platform::windows::apps::launch_application(
-            &platform,
-            target.arguments.as_deref(),
-            target.working_directory.as_deref(),
-        )
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = target;
-        Err("Application launch is only available on Windows".to_owned())
-    }
+    let platform = platform_target(target);
+    eskaisrun_platform::windows::apps::launch_application(
+        &platform,
+        target.arguments.as_deref(),
+        target.working_directory.as_deref(),
+    )
 }
 
 /// # Errors
@@ -710,36 +791,19 @@ pub fn launch_target_as_administrator(
     target: &LaunchTarget,
     executable_path: &str,
 ) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        eskaisrun_platform::windows::apps::launch_application_as_administrator(
-            executable_path,
-            target.arguments.as_deref(),
-            target.working_directory.as_deref(),
-        )
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (target, executable_path);
-        Err("Elevation is only available on Windows".to_owned())
-    }
+    eskaisrun_platform::windows::apps::launch_application_as_administrator(
+        executable_path,
+        target.arguments.as_deref(),
+        target.working_directory.as_deref(),
+    )
 }
 
 /// # Errors
 /// Returns an error when File Explorer cannot be opened.
 pub fn reveal_in_explorer(executable_path: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        eskaisrun_platform::windows::apps::reveal_application_in_explorer(executable_path)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = executable_path;
-        Err("Explorer integration is only available on Windows".to_owned())
-    }
+    eskaisrun_platform::windows::apps::reveal_application_in_explorer(executable_path)
 }
 
-#[cfg(target_os = "windows")]
 fn platform_target(target: &LaunchTarget) -> eskaisrun_platform::windows::apps::ApplicationTarget {
     use eskaisrun_platform::windows::apps::ApplicationTarget;
 
@@ -750,55 +814,45 @@ fn platform_target(target: &LaunchTarget) -> eskaisrun_platform::windows::apps::
     }
 }
 
-/// Show the resident launcher and ask the UI to reset to Root Search.
-#[cfg(target_os = "windows")]
-pub fn activate_root(native_hwnd: &AtomicIsize, ui_events: &Sender<AppEvent>) {
-    let hwnd = native_hwnd.load(Ordering::Acquire);
-    let previous_foreground =
-        if hwnd == 0 { None } else { foreground_window().filter(|handle| *handle != hwnd) };
-    if hwnd != 0 {
-        show_window(hwnd);
-    }
-    let _ = ui_events.try_send(AppEvent::ActivateRoot { previous_foreground });
+/// The foreground window, unless it is the launcher itself.
+fn other_foreground(launcher: &AtomicIsize) -> Option<isize> {
+    let launcher = launcher.load(Ordering::Acquire);
+    foreground_window().filter(|handle| *handle != launcher)
 }
 
-#[cfg(target_os = "windows")]
-fn start_tray(native_hwnd: &Arc<AtomicIsize>, ui_events: &Sender<AppEvent>) -> Option<Tray> {
+/// Ask the resident launcher to show Root Search.
+pub fn activate_root(native_hwnd: &AtomicIsize, ui_events: &EventSink) {
+    ui_events.send(AppEvent::ActivateRoot { previous_foreground: other_foreground(native_hwnd) });
+}
+
+fn start_tray(native_hwnd: &Arc<AtomicIsize>, ui_events: &EventSink) -> Option<Tray> {
     let open_hwnd = Arc::clone(native_hwnd);
     let open_events = ui_events.clone();
     let quit_events = ui_events.clone();
 
     match Tray::start(
         move || activate_root(&open_hwnd, &open_events),
-        move || {
-            let _ = quit_events.try_send(AppEvent::Quit);
-        },
+        move || quit_events.send(AppEvent::Quit),
     ) {
         Ok(tray) => Some(tray),
         Err(error) => {
-            let _ =
-                ui_events.try_send(AppEvent::Status(format!("System tray unavailable: {error}")));
+            ui_events.status(format!("System tray unavailable: {error}"));
             None
         }
     }
 }
 
-#[cfg(target_os = "windows")]
 pub struct PlatformRuntime {
     hotkeys: HotkeyRegistry,
     _clipboard_listener: ClipboardListener,
     _tray: Option<Tray>,
     worker: ClipboardWorker,
     applications: ApplicationsWorker,
-    ui_events: Sender<AppEvent>,
+    ui_events: EventSink,
     native_hwnd: Arc<AtomicIsize>,
     registered_application_hotkeys: Vec<LoadedApplicationHotkey>,
 }
 
-#[cfg(target_os = "windows")]
-impl Global for PlatformRuntime {}
-
-#[cfg(target_os = "windows")]
 impl PlatformRuntime {
     /// # Errors
     ///
@@ -807,15 +861,15 @@ impl PlatformRuntime {
     pub fn start(
         worker: ClipboardWorker,
         applications: ApplicationsWorker,
-        ui_events: Sender<AppEvent>,
+        ui_events: EventSink,
         native_hwnd: Arc<AtomicIsize>,
         launcher_binding: Option<LauncherHotkeyBinding>,
         command_states: &[(CommandId, CommandState)],
         application_hotkeys: &[LoadedApplicationHotkey],
     ) -> Result<Self, String> {
         let listener_worker = worker.clone();
-        let clipboard_listener = ClipboardListener::start(move |text| {
-            listener_worker.ingest(text);
+        let clipboard_listener = ClipboardListener::start(move |capture| {
+            listener_worker.ingest(capture);
         })?;
 
         let mut runtime = Self {
@@ -830,7 +884,14 @@ impl PlatformRuntime {
         };
 
         if let Some(binding) = launcher_binding {
-            runtime.register_launcher_hotkey(binding)?;
+            // Another launcher may own the shortcut; the tray still opens this one.
+            if let Err(error) = runtime.register_launcher_hotkey(binding) {
+                eprintln!("[startup] {} is not available: {error}", binding.label());
+                runtime.ui_events.status(format!(
+                    "{} is used by another application · open EskaisRun from the tray",
+                    binding.label()
+                ));
+            }
         }
 
         for (command, state) in command_states {
@@ -841,10 +902,10 @@ impl PlatformRuntime {
             if let Err(error) =
                 runtime.register_item_hotkey(&key, hotkey, &ItemLaunch::Command(*command))
             {
-                let _ = runtime.ui_events.try_send(AppEvent::Status(format!(
+                runtime.ui_events.status(format!(
                     "Saved shortcut for {} could not be registered: {error}",
                     command.as_str()
-                )));
+                ));
             }
         }
 
@@ -852,10 +913,10 @@ impl PlatformRuntime {
             match runtime.register_application_hotkey(binding) {
                 Ok(()) => runtime.registered_application_hotkeys.push(binding.clone()),
                 Err(error) => {
-                    let _ = runtime.ui_events.try_send(AppEvent::Status(format!(
+                    runtime.ui_events.status(format!(
                         "Saved shortcut for {} could not be registered: {error}",
                         binding.item_id
-                    )));
+                    ));
                 }
             }
         }
@@ -926,10 +987,10 @@ impl PlatformRuntime {
                             self.registered_application_hotkeys.push(binding);
                         }
                         Err(error) => {
-                            let _ = self.ui_events.try_send(AppEvent::Status(format!(
+                            self.ui_events.status(format!(
                                 "Shortcut for {} could not be updated: {error}",
                                 binding.item_id
-                            )));
+                            ));
                         }
                     }
                 }
@@ -941,9 +1002,9 @@ impl PlatformRuntime {
                                 .retain(|current| current.item_id != item_id);
                         }
                         Err(error) => {
-                            let _ = self.ui_events.try_send(AppEvent::Status(format!(
+                            self.ui_events.status(format!(
                                 "Shortcut for {item_id} could not be removed: {error}"
-                            )));
+                            ));
                         }
                     }
                 }
@@ -955,16 +1016,7 @@ impl PlatformRuntime {
         let hwnd = Arc::clone(&self.native_hwnd);
         let ui_events = self.ui_events.clone();
         self.hotkeys.register(LAUNCHER_HOTKEY_SLOT, binding.canonical(), move || {
-            let native_hwnd = hwnd.load(Ordering::Acquire);
-            if native_hwnd == 0 {
-                return;
-            }
-
-            let foreground = foreground_window().filter(|handle| *handle != native_hwnd);
-            if toggle_window(native_hwnd) {
-                let _ =
-                    ui_events.try_send(AppEvent::ActivateRoot { previous_foreground: foreground });
-            }
+            ui_events.send(AppEvent::ToggleRoot { previous_foreground: other_foreground(&hwnd) });
         })
     }
 
@@ -998,34 +1050,21 @@ impl PlatformRuntime {
                 let hwnd = Arc::clone(&self.native_hwnd);
                 let ui_events = self.ui_events.clone();
                 self.hotkeys.register(&slot, &hotkey.canonical, move || {
-                    let native_hwnd = hwnd.load(Ordering::Acquire);
-                    if native_hwnd == 0 {
-                        return;
-                    }
-
-                    let foreground = foreground_window().filter(|handle| *handle != native_hwnd);
-                    show_window(native_hwnd);
-                    let _ = ui_events
-                        .try_send(AppEvent::ActivateView { view, previous_foreground: foreground });
+                    let previous_foreground = other_foreground(&hwnd);
+                    ui_events.send(AppEvent::ActivateView { view, previous_foreground });
                 })
             }
             ItemLaunch::Application(target) => {
-                let hwnd = Arc::clone(&self.native_hwnd);
                 let applications = self.applications.clone();
                 let ui_events = self.ui_events.clone();
                 let item_id = key.id.clone();
                 let target = target.clone();
                 self.hotkeys.register(&slot, &hotkey.canonical, move || {
-                    let native_hwnd = hwnd.load(Ordering::Acquire);
-                    if native_hwnd != 0 {
-                        hide_window(native_hwnd);
-                    }
+                    ui_events.send(AppEvent::Hide);
                     match launch_target(&target) {
                         Ok(()) => applications.record_use(item_id.clone()),
                         Err(error) => {
-                            let _ = ui_events.try_send(AppEvent::Status(format!(
-                                "Could not launch {item_id}: {error}"
-                            )));
+                            ui_events.status(format!("Could not launch {item_id}: {error}"));
                         }
                     }
                 })
@@ -1034,21 +1073,39 @@ impl PlatformRuntime {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub struct PlatformRuntime;
-
-#[cfg(not(target_os = "windows"))]
-impl Global for PlatformRuntime {}
-
+/// Handles the launcher uses to reach the worker threads.
+#[derive(Clone)]
 pub struct UiRuntime {
-    pub events: Receiver<AppEvent>,
     pub worker: ClipboardWorker,
     pub applications: ApplicationsWorker,
 }
 
 #[cfg(test)]
+impl UiRuntime {
+    /// Workers that only record what the interface asks for.
+    pub fn recording() -> (Self, mpsc::Receiver<WorkerCommand>, mpsc::Receiver<ApplicationCommand>)
+    {
+        let (sender, commands) = mpsc::channel();
+        let (application_sender, application_commands) = mpsc::channel();
+        let runtime = Self {
+            worker: ClipboardWorker { sender },
+            applications: ApplicationsWorker { sender: application_sender },
+        };
+        (runtime, commands, application_commands)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event_channel() -> (EventSink, mpsc::Receiver<AppEvent>) {
+        let (sender, receiver) = mpsc::channel();
+        let sink = EventSink::new(move |event| {
+            let _ = sender.send(event);
+        });
+        (sink, receiver)
+    }
 
     fn binding(item_id: &str, value: &str, canonical: &str) -> LoadedApplicationHotkey {
         LoadedApplicationHotkey {
@@ -1064,7 +1121,7 @@ mod tests {
     #[test]
     fn icon_requests_are_acknowledged_even_without_an_icon() -> Result<(), String> {
         let store = ApplicationStore::open_in_memory().map_err(|error| error.to_string())?;
-        let (sender, receiver) = async_channel::bounded::<AppEvent>(4);
+        let (sender, receiver) = event_channel();
         let mut resolver = IconResolverSlot::default();
         let requests = vec![IconRequestSpec {
             item_id: "missing-app".to_owned(),
@@ -1085,7 +1142,7 @@ mod tests {
 
     #[test]
     fn corrupt_icon_bytes_are_not_published() {
-        let (sender, receiver) = async_channel::bounded::<AppEvent>(1);
+        let (sender, receiver) = event_channel();
         assert!(!publish_icon("corrupt", b"not a png", &sender));
         assert!(receiver.try_recv().is_err());
     }
@@ -1107,7 +1164,7 @@ mod tests {
     #[test]
     fn hotkey_sync_leaves_unchanged_bindings_alone() {
         let current = vec![binding("code", r"C:\Code\Code.exe", "control+alt+KeyS")];
-        assert!(plan_application_hotkey_sync(&current, &current).is_empty());
+        assert_eq!(plan_application_hotkey_sync(&current, &current), []);
     }
 
     #[test]
@@ -1122,37 +1179,62 @@ mod tests {
         assert_eq!(changes, vec![ApplicationHotkeyChange::Unregister("spotify".to_owned())]);
     }
 
-    #[test]
-    fn worker_events_are_not_dropped_when_the_channel_is_full() {
-        let (sender, receiver) = async_channel::bounded::<AppEvent>(1);
-        let producer = thread::spawn(move || {
-            for index in 0..3 {
-                publish(&sender, AppEvent::Status(format!("event-{index}")));
-            }
-        });
-
-        for index in 0..3 {
-            let event = receiver.recv_blocking().ok();
-            let wanted = format!("event-{index}");
-            assert!(
-                matches!(event, Some(AppEvent::Status(ref status)) if status == &wanted),
-                "event {index} was dropped"
-            );
-        }
-        let _ = producer.join();
+    fn capture(text: &str) -> WorkerCommand {
+        WorkerCommand::Ingest(ClipboardCapture {
+            content: ClipboardContent::Text(text.to_owned()),
+            source_app: Some("Notepad".to_owned()),
+        })
     }
 
-    #[cfg(target_os = "windows")]
+    #[test]
+    fn clipboard_commands_publish_the_new_history() -> Result<(), String> {
+        let store = ClipboardStore::open_in_memory().map_err(text)?;
+        let (sink, events) = event_channel();
+        let history = |command| -> Result<Vec<ClipboardEntry>, String> {
+            run_clipboard_command(&store, &sink, command)?;
+            match events.try_recv() {
+                Ok(AppEvent::ClipboardSnapshot(entries)) => Ok(entries),
+                other => Err(format!("expected a snapshot, got {other:?}")),
+            }
+        };
+
+        let id = history(capture("one"))?[0].id;
+        assert_eq!(history(capture("two"))?.len(), 2);
+        assert!(history(WorkerCommand::TogglePin(id))?[0].pinned);
+        let label = Some("First".to_owned());
+        let entries = history(WorkerCommand::SetLabel { id, label: label.clone() })?;
+        assert_eq!((entries[0].id, &entries[0].label), (id, &label));
+        assert_eq!(entries[0].source_app.as_deref(), Some("Notepad"));
+        assert_eq!(history(WorkerCommand::Delete(id))?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn previews_carry_the_start_of_long_texts() -> Result<(), String> {
+        let store = ClipboardStore::open_in_memory().map_err(text)?;
+        let long = "é".repeat(PREVIEW_TEXT_CHARS + 1);
+        let entry = store.ingest_text(&long, None, 1).map_err(text)?.ok_or("missing")?;
+        let (sink, events) = event_channel();
+        run_clipboard_command(
+            &store,
+            &sink,
+            WorkerCommand::LoadPreview { id: entry.id, bounds: (10, 10) },
+        )?;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(AppEvent::ClipboardPreview { preview: ClipPreview::Text(shown), .. })
+                if shown.chars().count() == PREVIEW_TEXT_CHARS
+        ));
+        Ok(())
+    }
+
     #[test]
     fn activate_root_asks_the_ui_to_show_root_search() {
         let hwnd = AtomicIsize::new(0);
-        let (sender, receiver) = async_channel::bounded::<AppEvent>(4);
+        let (sender, receiver) = event_channel();
 
         activate_root(&hwnd, &sender);
 
-        assert!(matches!(
-            receiver.try_recv().ok(),
-            Some(AppEvent::ActivateRoot { previous_foreground: None })
-        ));
+        assert!(matches!(receiver.try_recv(), Ok(AppEvent::ActivateRoot { .. })));
     }
 }

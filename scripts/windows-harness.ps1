@@ -39,6 +39,28 @@ public static class EskaisRunNative
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    // `Process.MainWindowHandle` can return an internal Rune window instead of the launcher.
+    public static IntPtr FindLauncher(int processId)
+    {
+        IntPtr window = IntPtr.Zero;
+        while ((window = FindWindowEx(IntPtr.Zero, window, "RuneWindow", "EskaisRun")) != IntPtr.Zero)
+        {
+            uint owner;
+            GetWindowThreadProcessId(window, out owner);
+            if (owner == (uint)processId && IsWindowVisible(window)) return window;
+        }
+        return IntPtr.Zero;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool PostMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+
     [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
@@ -140,12 +162,12 @@ function Wait-EskaisRunWindow {
             throw "EskaisRun exited before creating a window (exit code $($Process.ExitCode))."
         }
 
-        $Process.Refresh()
-        if ($Process.MainWindowHandle -ne [IntPtr]::Zero) {
-            return $Process.MainWindowHandle
+        $window = [EskaisRunNative]::FindLauncher($Process.Id)
+        if ($window -ne [IntPtr]::Zero) {
+            return $window
         }
 
-        Start-Sleep -Milliseconds 25
+        Start-Sleep -Milliseconds 5
     }
 
     throw "Timed out waiting for the EskaisRun window after ${TimeoutMs}ms."
@@ -199,10 +221,12 @@ function Send-EskaisRunChord {
     [EskaisRunNative]::SendChord($Modifiers, $VirtualKey)
 }
 
+# Asks the launcher to hide, as Alt+F4 does. It destroys the window: showing it again creates one
+# with another handle.
 function Hide-EskaisRunWindow {
     param([Parameter(Mandatory = $true)][IntPtr]$Handle)
 
-    [void][EskaisRunNative]::ShowWindow($Handle, 0)
+    [void][EskaisRunNative]::PostMessage($Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
 }
 
 function Test-EskaisRunWindowVisible {

@@ -14,47 +14,55 @@ function Assert-NotContains {
     }
 }
 
-Assert-NotContains "crates/eskaisrun-core/Cargo.toml" @("gpui", "windows", "rusqlite", "keepass")
-Assert-NotContains "crates/eskaisrun-providers/Cargo.toml" @("eskaisrun-app", "gpui", "windows-sys", "windows =", "windows-strings")
-Assert-NotContains "crates/eskaisrun-platform/Cargo.toml" @("eskaisrun-app", "gpui", "rusqlite")
+Assert-NotContains "crates/eskaisrun-core/Cargo.toml" @("rune", "windows", "rusqlite", "keepass")
+Assert-NotContains "crates/eskaisrun-providers/Cargo.toml" @("eskaisrun-app", "rune", "windows-sys", "windows =", "windows-strings")
+Assert-NotContains "crates/eskaisrun-platform/Cargo.toml" @("eskaisrun-app", "rune", "rusqlite")
 Assert-NotContains "crates/eskaisrun-app/Cargo.toml" @("rusqlite", "windows-sys")
 
 # Source-level boundaries target actual imports/qualified paths rather than
 # comments/documentation mentioning a technology name.
-Assert-NotContains "crates/eskaisrun-app/src/launcher.rs" @(
-    "(?m)^\s*use\s+rusqlite",
-    "rusqlite::",
-    "(?m)^\s*use\s+windows_sys",
-    "windows_sys::",
-    "windows::Win32"
-)
+foreach ($file in @("launcher.rs", "view.rs")) {
+    Assert-NotContains "crates/eskaisrun-app/src/$file" @(
+        "(?m)^\s*use\s+rusqlite",
+        "rusqlite::",
+        "(?m)^\s*use\s+windows_sys",
+        "windows_sys::",
+        "windows::Win32"
+    )
+}
 Assert-NotContains "crates/eskaisrun-providers/src/clipboard.rs" @(
-    "(?m)^\s*use\s+gpui(?:_kit)?",
-    "gpui(?:_kit)?::",
+    "(?m)^\s*use\s+rune",
+    "rune::",
     "(?m)^\s*use\s+windows_sys",
     "windows_sys::"
 )
 Assert-NotContains "crates/eskaisrun-providers/src/applications.rs" @(
-    "(?m)^\s*use\s+gpui(?:_kit)?",
-    "gpui(?:_kit)?::",
+    "(?m)^\s*use\s+rune",
+    "rune::",
     "(?m)^\s*use\s+windows",
     "windows::Win32"
 )
 Assert-NotContains "crates/eskaisrun-providers/src/root_search.rs" @(
-    "(?m)^\s*use\s+gpui(?:_kit)?",
-    "gpui(?:_kit)?::",
+    "(?m)^\s*use\s+rune",
+    "rune::",
     "(?m)^\s*use\s+windows",
     "windows::Win32"
 )
 Assert-NotContains "crates/eskaisrun-platform/src/windows.rs" @(
-    "(?m)^\s*use\s+gpui(?:_kit)?",
-    "gpui(?:_kit)?::",
+    "(?m)^\s*use\s+rune",
+    "rune::",
+    "(?m)^\s*use\s+rusqlite",
+    "rusqlite::"
+)
+Assert-NotContains "crates/eskaisrun-platform/src/windows/clipboard.rs" @(
+    "(?m)^\s*use\s+rune",
+    "rune::",
     "(?m)^\s*use\s+rusqlite",
     "rusqlite::"
 )
 Assert-NotContains "crates/eskaisrun-platform/src/windows/apps.rs" @(
-    "(?m)^\s*use\s+gpui(?:_kit)?",
-    "gpui(?:_kit)?::",
+    "(?m)^\s*use\s+rune",
+    "rune::",
     "(?m)^\s*use\s+rusqlite",
     "rusqlite::"
 )

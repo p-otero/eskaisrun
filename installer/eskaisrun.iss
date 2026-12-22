@@ -51,6 +51,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "eskaisrun.exe"; Flags: ignoreversion
+Source: "..\crates\eskaisrun-app\assets\fonts\OFL.txt"; DestDir: "{app}\licenses"; DestName: "Geist-OFL.txt"; Flags: ignoreversion
+Source: "..\crates\eskaisrun-app\assets\icons\LUCIDE-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\EskaisRun"; Filename: "{app}\eskaisrun.exe"

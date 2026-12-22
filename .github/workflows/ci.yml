@@ -22,42 +22,60 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  quality:
+  # Checks that need no Windows and no build. Linux minutes are cheaper and start sooner.
+  policy:
+    name: Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Architecture boundaries
+        shell: pwsh
+        run: ./scripts/check-architecture.ps1
+
+      - name: Dependency policy
+        run: cargo deny --locked check
+
+  windows:
     name: Windows quality gates
-    runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 30
+    runs-on: windows-latest
+    timeout-minutes: 45
 
     defaults:
       run:
         shell: powershell
 
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Prepare persistent local state
-        run: |
-          $stateRoot = Join-Path $env:LOCALAPPDATA "EskaisRun"
-          $target = Join-Path $stateRoot "cargo-target-actions"
-          $tools = Join-Path $stateRoot "cargo-tools"
-          $toolsBin = Join-Path $tools "bin"
-
-          New-Item -ItemType Directory -Force -Path $target, $toolsBin | Out-Null
-
-          "CARGO_TARGET_DIR=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CARGO_TERM_COLOR=always" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "ESKAISRUN_CARGO_TOOLS=$tools" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          $toolsBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-          Write-Host "Runner: $env:RUNNER_NAME"
-          Write-Host "Cargo target: $target"
-          Write-Host "Project tools: $tools"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Ensure Rust toolchain
         run: ./scripts/ensure-rust-toolchain.ps1
 
-      - name: Format
-        run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -65,27 +83,28 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace --all-features
 
-      - name: Architecture boundaries
-        run: ./scripts/check-architecture.ps1
-
-      - name: Install cargo-deny for full validation
-        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-        run: |
-          $deny = Join-Path $env:ESKAISRUN_CARGO_TOOLS "bin\cargo-deny.exe"
-          if (-not (Test-Path -LiteralPath $deny)) {
-              cargo install cargo-deny --locked --version 0.20.2 --root $env:ESKAISRUN_CARGO_TOOLS
-          }
-
-      - name: Dependency policy
-        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-        run: cargo deny check
-
       - name: Release build
         if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
         run: cargo build --locked --workspace --release
 
       - name: Verify GUI subsystem
         if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-        run: |
-          $exe = Join-Path $env:CARGO_TARGET_DIR "release\eskaisrun.exe"
-          ./scripts/verify-gui-subsystem.ps1 -Exe $exe
+        run: ./scripts/verify-gui-subsystem.ps1 -Exe "$env:CARGO_TARGET_DIR\release\eskaisrun.exe"
+
+      # Uses the release build above, so the evidence costs seconds instead of another build.
+      - name: Capture keyboard-driven scenarios
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+        run: ./scripts/run-visual-harness.ps1 -ExePath "$env:CARGO_TARGET_DIR\release\eskaisrun.exe" -OutputDir "artifacts/visual"
+
+      # The release workflow runs this same script, so a runner image change shows up here first.
+      - name: Build installer
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        run: ./scripts/build-installer.ps1 -Version "0.0.0-ci" -Exe "$env:CARGO_TARGET_DIR\release\eskaisrun.exe"
+
+      - name: Upload visual evidence
+        if: always() && hashFiles('artifacts/visual/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visual-${{ github.run_id }}
+          path: artifacts/visual
+          retention-days: 7

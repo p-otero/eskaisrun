@@ -82,7 +82,6 @@ or a secondary action with:
 - Browser replacement features.
 - Cloud sync owned by EskaisRun.
 - Building a custom password vault or custom cryptography.
-- Rich image clipboard history in the first milestone.
 
 ## 5. Core UX
 
@@ -191,7 +190,7 @@ Search Aggregator
 Nucleo + EskaisRun ranking/frecency
      │
      ▼
-GPUI render
+Rune render
 ```
 
 ### Proposed crates/modules
@@ -208,7 +207,7 @@ crates/
 ├── provider-clipboard
 ├── provider-keepass    P1
 ├── provider-files      P2
-└── ui                  GPUI components + theme
+└── ui                  Rune view + theme
 ```
 
 ## 8. Data model
@@ -279,7 +278,7 @@ Validate visual hierarchy and keyboard model before native implementation.
 
 ### M1 — Native launcher shell
 
-- GPUI window and theme
+- window and theme
 - global hotkey
 - command dispatcher
 - keyboard navigation

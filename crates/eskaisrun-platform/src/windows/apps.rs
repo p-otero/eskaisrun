@@ -780,8 +780,8 @@ mod tests {
         let applications = discover_installed_applications()?;
         assert!(!applications.is_empty(), "expected at least one Windows application");
         for application in &applications {
-            assert!(!application.name.trim().is_empty());
-            assert!(!application.item_id.is_empty());
+            assert_ne!(application.name.trim(), "");
+            assert_ne!(application.item_id, "");
         }
         assert!(
             applications

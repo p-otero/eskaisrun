@@ -11,10 +11,11 @@ A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberatel
 - **Local-first** — clipboard and usage data stay local.
 - **Do not reinvent cryptography** — secrets come from a dedicated provider such as KeePass/KDBX.
 
-## Proposed stack
+## Stack
 
 - Rust stable, edition 2024
-- GPUI family; M1 evaluates `gpui-kit` 0.6.x as the aligned GPUI + component facade
+- [Rune](https://github.com/anomalyco/rune) for the interface, drawn on the CPU ([why](docs/adr/0004-rune-ui.md))
+- The dark theme of `eskais-ui`, with Geist and Lucide icons
 - Nucleo for fuzzy matching
 - SQLite for clipboard history, frecency and settings
 - Windows APIs via `windows-rs`
@@ -26,7 +27,7 @@ A tiny, keyboard-first launcher for Windows, inspired by Raycast but deliberatel
 
 1. Global `Alt+Space` hotkey.
 2. Search installed applications.
-3. Clipboard text history.
+3. Clipboard history for text and images, with previews, pins, labels and type filters.
 4. Full keyboard navigation.
 5. Action panel.
 6. Performance instrumentation from day one.

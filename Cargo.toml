@@ -11,7 +11,11 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.99.1"
+
+[workspace.dependencies]
+# Rune has no releases yet: pin the exact revision (docs/adr/0004-rune-ui.md).
+rune = { git = "https://github.com/anomalyco/rune", version = "0.0.1", rev = "f5f251b11d4e70efc586fea23a41bd6eccf3bca8", default-features = false, features = ["cpu-boot", "text-edit", "text-full", "icons", "virtual-list", "png", "accessibility", "partial-damage", "retained-paint"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
