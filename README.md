@@ -8,7 +8,7 @@ Download `EskaisRun-<version>-setup.exe` from the [latest release](https://githu
 
 Open it with `Alt+Space`. `Ctrl+K` shows what can be done with the selected item and `Ctrl+,` opens Settings.
 
-Screenshot Area and Screenshot and Annotate have no shortcut at first: select them, press `Ctrl+K` and choose Set Hotkey.
+Screenshot Area and Screenshot and Annotate have no shortcut at first: select them, press `Ctrl+K` and choose Set Hotkey. Drag to select an area or click a window.
 
 ## Product principles
 
@@ -41,7 +41,7 @@ Screenshot Area and Screenshot and Annotate have no shortcut at first: select th
 6. Performance instrumentation from day one.
 7. File search by name.
 8. Snippets, and Settings for the global shortcut, new versions and ignored applications.
-9. Screen capture of an area, with arrows, boxes, text and hidden parts ([why it is our own](docs/adr/0006-screen-capture.md)).
+9. Screen capture of an area or a window, with arrows, boxes, text, hidden parts and a note for whoever receives it ([why it is our own](docs/adr/0006-screen-capture.md)).
 10. Web searches and addresses in the default browser.
 
 Then add KeePass/KDBX secrets.

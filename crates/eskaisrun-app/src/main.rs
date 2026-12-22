@@ -18,6 +18,7 @@ use std::{
 };
 
 use eskaisrun_platform::windows::{
+    capture::{HDR_ARGUMENT, copy_hdr_screens},
     release_free_heap_memory,
     single_instance::{InstanceServer, SingleInstance},
     startup::STARTUP_ARGUMENT,
@@ -155,6 +156,12 @@ fn app_spec() -> AppSpec<Launcher> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(HDR_ARGUMENT) {
+        if let Err(error) = copy_hdr_screens(std::io::stdout().lock()) {
+            eprintln!("[capture] {error}");
+        }
+        return;
+    }
     let mut started = Some(Instant::now());
     let start_hidden = launched_at_startup(std::env::args().skip(1));
     let native_hwnd = Arc::new(AtomicIsize::new(0));

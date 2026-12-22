@@ -1,8 +1,9 @@
-//! Settings: the shortcut of the launcher, new versions and ignored applications.
+//! Settings: the shortcut of the launcher, the search engine, new versions and ignored applications.
 
 use eskaisrun_core::{
     LauncherViewId,
     settings::{SettingAction, is_newer},
+    web::SearchEngine,
 };
 use eskaisrun_providers::clipboard::{Settings, StoredCommandHotkey};
 
@@ -16,6 +17,7 @@ const HOUR: i64 = 3_600_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettingRow {
     Shortcut,
+    SearchEngine,
     UpdateChecks,
     Version,
     /// An application left out of the clipboard history.
@@ -26,6 +28,7 @@ impl SettingRow {
     pub(crate) fn title(&self) -> &str {
         match self {
             Self::Shortcut => "Shortcut to Open EskaisRun",
+            Self::SearchEngine => "Search the Web With",
             Self::UpdateChecks => "Look for New Versions",
             Self::Version => "Version",
             Self::IgnoredApp(name) => name,
@@ -62,7 +65,13 @@ impl Launcher {
     pub(super) fn refresh_settings(&mut self) {
         let query = self.state.query().trim().to_lowercase();
         let ignored = self.settings.stored.ignored_apps.iter().cloned().map(SettingRow::IgnoredApp);
-        self.settings.rows = [SettingRow::Shortcut, SettingRow::UpdateChecks, SettingRow::Version]
+        let rows = [
+            SettingRow::Shortcut,
+            SettingRow::SearchEngine,
+            SettingRow::UpdateChecks,
+            SettingRow::Version,
+        ];
+        self.settings.rows = rows
             .into_iter()
             .chain(ignored)
             .filter(|row| row.title().to_lowercase().contains(&query))
@@ -86,6 +95,11 @@ impl Launcher {
                 }
                 actions
             }
+            SettingRow::SearchEngine => SearchEngine::ALL
+                .into_iter()
+                .filter(|engine| *engine != self.settings.stored.search_engine)
+                .map(SettingAction::SearchWith)
+                .collect(),
             SettingRow::UpdateChecks if self.settings.stored.check_updates => {
                 vec![SettingAction::TurnUpdatesOff]
             }
@@ -110,6 +124,10 @@ impl Launcher {
             SettingAction::ChangeShortcut => self.start_recording(HotkeyOwner::Launcher),
             SettingAction::ResetShortcut => {
                 self.set_launcher_hotkey(Settings::default().launcher_hotkey);
+            }
+            SettingAction::SearchWith(engine) => {
+                self.settings.stored.search_engine = engine;
+                self.runtime.worker.save_setting(SettingCommand::SearchEngine(engine));
             }
             SettingAction::TurnUpdatesOn => {
                 self.save_update_checks(true);

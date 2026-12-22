@@ -51,6 +51,7 @@ pub(super) fn settings_content(launcher: &Launcher) -> El {
 fn row_key(row: &SettingRow) -> String {
     match row {
         SettingRow::Shortcut => "setting-shortcut".to_owned(),
+        SettingRow::SearchEngine => "setting-search-engine".to_owned(),
         SettingRow::UpdateChecks => "setting-updates".to_owned(),
         SettingRow::Version => "setting-version".to_owned(),
         SettingRow::IgnoredApp(name) => format!("ignored-{name}"),
@@ -64,6 +65,7 @@ fn setting_row(launcher: &Launcher, index: usize) -> El {
     let muted = |value: String| text(value).font(CAPTION).color(paint(|c| c.muted_foreground));
     let glyph = match setting {
         SettingRow::Shortcut => &icons::KEYBOARD,
+        SettingRow::SearchEngine => &icons::GLOBE,
         SettingRow::UpdateChecks => &icons::BELL,
         SettingRow::Version => &icons::DOWNLOAD,
         SettingRow::IgnoredApp(_) => &icons::BAN,
@@ -82,6 +84,9 @@ fn setting_row(launcher: &Launcher, index: usize) -> El {
     let (detail, value) = match setting {
         SettingRow::Shortcut => {
             (String::new(), super::shortcut(&launcher.settings.stored.launcher_hotkey.display))
+        }
+        SettingRow::SearchEngine => {
+            (String::new(), badge(launcher.settings.stored.search_engine.name()))
         }
         SettingRow::UpdateChecks => {
             let on = launcher.settings.stored.check_updates;
@@ -116,6 +121,7 @@ pub(super) const fn setting_menu_item(action: SettingAction) -> MenuItem {
     let icon = match action {
         SettingAction::ChangeShortcut => &icons::KEYBOARD,
         SettingAction::ResetShortcut | SettingAction::CheckNow => &icons::REFRESH_CW,
+        SettingAction::SearchWith(_) => &icons::GLOBE,
         SettingAction::TurnUpdatesOn | SettingAction::TurnUpdatesOff => &icons::BELL,
         SettingAction::OpenDownload => &icons::EXTERNAL_LINK,
         SettingAction::RecordAgain => &icons::CLIPBOARD_LIST,

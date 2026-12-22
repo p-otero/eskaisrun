@@ -7,6 +7,45 @@ pub struct WebPage {
     pub url: String,
 }
 
+/// Where the words that are not an address are searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchEngine {
+    #[default]
+    Google,
+    DuckDuckGo,
+    Bing,
+    Brave,
+}
+
+impl SearchEngine {
+    pub const ALL: [Self; 4] = [Self::Google, Self::DuckDuckGo, Self::Bing, Self::Brave];
+
+    /// Its name, which also identifies it in the stored settings.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Bing => "Bing",
+            Self::Brave => "Brave",
+        }
+    }
+
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|engine| engine.name() == name)
+    }
+
+    const fn address(self) -> &'static str {
+        match self {
+            Self::Google => "https://www.google.com/search?q=",
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Self::Bing => "https://www.bing.com/search?q=",
+            Self::Brave => "https://search.brave.com/search?q=",
+        }
+    }
+}
+
 /// Endings that make a word an address. Many others are also file extensions or plain words.
 const DOMAINS: [&str; 24] = [
     "ai", "app", "blog", "cat", "cloud", "co", "com", "de", "dev", "edu", "es", "eu", "fr", "gg",
@@ -15,7 +54,7 @@ const DOMAINS: [&str; 24] = [
 
 /// The pages for a query: itself when it is an address, and always a search for it.
 #[must_use]
-pub fn web_pages(query: &str) -> Vec<WebPage> {
+pub fn web_pages(query: &str, engine: SearchEngine) -> Vec<WebPage> {
     let query = query.trim();
     if query.is_empty() {
         return Vec::new();
@@ -25,8 +64,8 @@ pub fn web_pages(query: &str) -> Vec<WebPage> {
         pages.push(WebPage { title: format!("Open {query}"), url });
     }
     pages.push(WebPage {
-        title: format!("Search the web for “{query}”"),
-        url: format!("https://www.google.com/search?q={}", encoded(query)),
+        title: format!("Search {} for “{query}”", engine.name()),
+        url: format!("{}{}", engine.address(), encoded(query)),
     });
     pages
 }
@@ -76,7 +115,7 @@ mod tests {
     use super::*;
 
     fn opened(query: &str) -> Option<String> {
-        let mut pages = web_pages(query);
+        let mut pages = web_pages(query, SearchEngine::Google);
         (pages.len() == 2).then(|| pages.swap_remove(0).url)
     }
 
@@ -110,18 +149,29 @@ mod tests {
             r"example.com\a",
         ] {
             assert_eq!(opened(query), None, "{query}");
-            assert_eq!(web_pages(query).len(), 1, "{query}");
+            assert_eq!(web_pages(query, SearchEngine::Google).len(), 1, "{query}");
         }
-        assert_eq!(web_pages("  "), Vec::new());
+        assert_eq!(web_pages("  ", SearchEngine::Google), Vec::new());
     }
 
     #[test]
     fn searches_are_encoded() {
-        let pages = web_pages("año & 100% c++");
-        assert_eq!(pages[0].title, "Search the web for “año & 100% c++”");
+        let pages = web_pages("año & 100% c++", SearchEngine::Google);
+        assert_eq!(pages[0].title, "Search Google for “año & 100% c++”");
         assert_eq!(
             pages[0].url,
             "https://www.google.com/search?q=a%C3%B1o%20%26%20100%25%20c%2B%2B"
         );
+    }
+
+    #[test]
+    fn every_engine_is_found_by_its_name_and_searches_in_its_own_page() {
+        for engine in SearchEngine::ALL {
+            assert_eq!(SearchEngine::named(engine.name()), Some(engine));
+            let page = web_pages("a b", engine).swap_remove(0);
+            assert!(page.url.starts_with("https://") && page.url.ends_with("?q=a%20b"));
+            assert!(page.title.contains(engine.name()));
+        }
+        assert_eq!(SearchEngine::named("AltaVista"), None);
     }
 }

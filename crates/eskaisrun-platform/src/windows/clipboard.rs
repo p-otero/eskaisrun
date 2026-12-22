@@ -217,15 +217,7 @@ fn capture_clipboard() -> Result<Option<ClipboardCapture>, String> {
 
     let png = register_format("PNG");
     let content = if is_available(CF_UNICODETEXT) {
-        let bytes = read_block(CF_UNICODETEXT, usize::MAX)?;
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .take_while(|unit| *unit != 0)
-            .collect();
-        ClipboardContent::Text(String::from_utf16_lossy(&units))
+        ClipboardContent::Text(read_text()?)
     } else if is_available(png) {
         ClipboardContent::Png(read_block(png, MAX_BITMAP_BYTES)?)
     } else if is_available(CF_DIB) {
@@ -234,6 +226,25 @@ fn capture_clipboard() -> Result<Option<ClipboardCapture>, String> {
         return Ok(None);
     };
     Ok(Some(ClipboardCapture { content, source_app }))
+}
+
+/// The text of the open clipboard.
+fn read_text() -> Result<String, String> {
+    let bytes = read_block(CF_UNICODETEXT, usize::MAX)?;
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    Ok(String::from_utf16_lossy(&units))
+}
+
+/// The text to paste, if there is one.
+pub(super) fn clipboard_text() -> Option<String> {
+    let _clipboard = ClipboardOpenGuard::open().ok()?;
+    is_available(CF_UNICODETEXT).then(read_text)?.ok()
 }
 
 fn is_available(format: u32) -> bool {
