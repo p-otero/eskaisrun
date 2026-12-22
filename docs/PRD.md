@@ -51,7 +51,7 @@ or a secondary action with:
 - Contextual action panel.
 - Pin/unpin clipboard entries.
 - Applications left out of the clipboard history, chosen from something copied from them.
-- Screen capture: choose an area, which goes to the clipboard and its history, and draw on it first when needed.
+- Screen capture: choose an area or a window, which goes to the clipboard and its history, and draw on it first when needed.
 - Web: a query can be searched, or opened when it is an address, in the default browser.
 - Snippets: named texts kept until they are deleted, written by hand or saved from the clipboard.
 - Notice of new versions: one request a day to the releases page on GitHub, which sends nothing about the user and can be turned off. It never downloads or installs anything by itself.

@@ -1,10 +1,13 @@
 //! What the Settings view offers for each of its rows.
 
+use crate::web::SearchEngine;
+
 /// Actions of a Settings row. `Enter` runs the first one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingAction {
     ChangeShortcut,
     ResetShortcut,
+    SearchWith(SearchEngine),
     TurnUpdatesOn,
     TurnUpdatesOff,
     CheckNow,
@@ -18,6 +21,10 @@ impl SettingAction {
         match self {
             Self::ChangeShortcut => "Change Shortcut",
             Self::ResetShortcut => "Reset to Alt+Space",
+            Self::SearchWith(SearchEngine::Google) => "Use Google",
+            Self::SearchWith(SearchEngine::DuckDuckGo) => "Use DuckDuckGo",
+            Self::SearchWith(SearchEngine::Bing) => "Use Bing",
+            Self::SearchWith(SearchEngine::Brave) => "Use Brave",
             Self::TurnUpdatesOn => "Turn On",
             Self::TurnUpdatesOff => "Turn Off",
             Self::CheckNow => "Check Now",

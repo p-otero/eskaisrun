@@ -3,20 +3,24 @@
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, LPARAM, RECT},
-    Graphics::Gdi::{
-        ANTIALIASED_QUALITY, AddFontMemResourceEx, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt,
-        CAPTUREBLT, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush,
-        GetDC, GetTextExtentPoint32W, HBITMAP, HDC, HGDIOBJ, HMONITOR, OUT_DEFAULT_PRECIS,
-        ReleaseDC, RemoveFontMemResourceEx, SRCCOPY, SelectObject, SetBkMode, SetDIBitsToDevice,
-        SetTextColor, TRANSPARENT, TextOutW,
+    Foundation::{HANDLE, HWND, LPARAM, RECT},
+    Graphics::{
+        Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::{
+            ANTIALIASED_QUALITY, AddFontMemResourceEx, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+            BitBlt, CAPTUREBLT, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
+            CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+            EnumDisplayMonitors, GdiFlush, GetDC, GetTextExtentPoint32W, HBITMAP, HDC, HGDIOBJ,
+            HMONITOR, OUT_DEFAULT_PRECIS, ReleaseDC, RemoveFontMemResourceEx, SRCCOPY,
+            SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor, TRANSPARENT, TextOutW,
+        },
     },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN,
+            EnumWindows, GWL_EXSTYLE, GetClassNameW, GetSystemMetrics, GetWindowLongW, IsIconic,
+            IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, WS_EX_TRANSPARENT,
         },
     },
 };
@@ -25,6 +29,8 @@ use windows_sys::core::BOOL;
 use super::{
     super::{address, last_os_error, pointer, wide},
     canvas::{Color, Mask, Rect},
+    hdr::HdrCopy,
+    highlights::restore,
     paint::{Screenshot, Typeface},
     session::Monitor,
 };
@@ -55,7 +61,7 @@ struct Bitmap {
     device: HDC,
     handle: HBITMAP,
     original: HGDIOBJ,
-    pixels: *const Color,
+    pixels: *mut Color,
     length: usize,
 }
 
@@ -86,6 +92,14 @@ impl Bitmap {
             }
             let original = SelectObject(device, bitmap);
             Ok(Self { device, handle: bitmap, original, pixels: pixels.cast(), length })
+        }
+    }
+
+    fn pixels_mut(&mut self) -> &mut [Color] {
+        // SAFETY: as in `pixels`, and nothing else reads them while `self` is borrowed.
+        unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts_mut(self.pixels, self.length)
         }
     }
 
@@ -148,6 +162,11 @@ impl Desktop {
         };
         // Windows refuses while the screen is locked or asks for an administrator.
         if copied == 0 { Err(last_os_error("BitBlt")) } else { Ok(Self { area, bitmap }) }
+    }
+
+    /// Give the HDR content of `part` the brightness it had on the screen.
+    pub(super) fn correct_hdr(&mut self, part: Rect, hdr: &HdrCopy) {
+        restore(self.bitmap.pixels_mut(), self.area, part, &hdr.frames(part));
     }
 }
 
@@ -220,6 +239,55 @@ pub(super) fn monitors() -> Vec<Monitor> {
     // SAFETY: `add` runs only during this call, while `found` is alive.
     unsafe { EnumDisplayMonitors(null_mut(), null(), Some(add), address(&raw mut found)) };
     found
+}
+
+/// The areas a click can select: the windows, those in front first, and then whole screens.
+pub(super) fn windows(monitors: &[Monitor], area: Rect) -> Vec<Rect> {
+    unsafe extern "system" fn add(window: HWND, found: LPARAM) -> BOOL {
+        if let Some(area) = window_area(window) {
+            // SAFETY: `found` is the list below, which nothing else uses until the end.
+            unsafe { (*pointer::<Vec<Rect>>(found)).push(area) };
+        }
+        1
+    }
+
+    let mut found: Vec<Rect> = Vec::new();
+    // SAFETY: `add` runs only during this call, while `found` is alive.
+    unsafe { EnumWindows(Some(add), address(&raw mut found)) };
+    found
+        .into_iter()
+        .chain(monitors.iter().map(|monitor| monitor.area))
+        .map(|window| window.intersection(area))
+        .filter(|window| !window.is_empty())
+        .collect()
+}
+
+/// What a window covers without its shadow, or `None` when there is nothing to see.
+fn window_area(window: HWND) -> Option<Rect> {
+    let (mut hidden, mut area) = (0_u32, RECT::default());
+    let mut class = [0_u16; 32];
+    // SAFETY: Windows accepts any handle, and the pointers are to live locals of the given sizes.
+    unsafe {
+        let style = GetWindowLongW(window, GWL_EXSTYLE).cast_unsigned();
+        if IsWindowVisible(window) == 0
+            || IsIconic(window) != 0
+            // Clicks go through it: it decorates what is behind.
+            || style & WS_EX_TRANSPARENT != 0
+        {
+            return None;
+        }
+        let cloaked = DWMWA_CLOAKED.cast_unsigned();
+        let bounds = DWMWA_EXTENDED_FRAME_BOUNDS.cast_unsigned();
+        DwmGetWindowAttribute(window, cloaked, (&raw mut hidden).cast(), 4);
+        if hidden != 0 || DwmGetWindowAttribute(window, bounds, (&raw mut area).cast(), 16) != 0 {
+            return None;
+        }
+        GetClassNameW(window, class.as_mut_ptr(), 32);
+    }
+    // The desktop covers every screen. One of them is more useful.
+    let is_desktop = ["Progman", "WorkerW"].iter().any(|name| class.starts_with(&wide(name)));
+    let area = Rect { left: area.left, top: area.top, right: area.right, bottom: area.bottom };
+    (!is_desktop && !area.is_empty()).then_some(area)
 }
 
 /// The interface font, available to this program while it lives.
@@ -329,7 +397,7 @@ mod tests {
 
         use crate::windows::capture::{Session, paint};
 
-        let session = Session::new(monitors(), false);
+        let session = Session::new(monitors(), Vec::new(), false);
         let font = Font::load(&[]);
         for _ in 0..5 {
             let started = Instant::now();
@@ -343,6 +411,15 @@ mod tests {
                 drawing.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn a_click_on_any_screen_selects_something_inside_it() {
+        let monitors = monitors();
+        let area = monitors.iter().fold(Rect::default(), |area, monitor| area.union(monitor.area));
+        let windows = windows(&monitors, area);
+        assert!(windows.iter().all(|window| window.intersection(area) == *window));
+        assert!(monitors.iter().all(|monitor| windows.contains(&monitor.area)));
     }
 
     #[test]

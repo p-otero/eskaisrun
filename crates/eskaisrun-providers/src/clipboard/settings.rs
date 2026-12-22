@@ -1,5 +1,6 @@
 //! Settings, kept in the same database as the history they configure.
 
+use eskaisrun_core::web::SearchEngine;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{ClipboardError, ClipboardStore, StoredCommandHotkey};
@@ -7,6 +8,7 @@ use super::{ClipboardError, ClipboardStore, StoredCommandHotkey};
 const LAUNCHER_HOTKEY: &str = "launcher-hotkey";
 const LAUNCHER_HOTKEY_LABEL: &str = "launcher-hotkey-label";
 const CHECK_UPDATES: &str = "check-updates";
+const SEARCH_ENGINE: &str = "search-engine";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -14,6 +16,7 @@ pub struct Settings {
     pub launcher_hotkey: StoredCommandHotkey,
     /// Whether to ask now and then if there is a newer version.
     pub check_updates: bool,
+    pub search_engine: SearchEngine,
     /// Applications whose copies are not recorded, by the name entries show.
     pub ignored_apps: Vec<String>,
 }
@@ -26,6 +29,7 @@ impl Default for Settings {
                 display: "Alt+Space".to_owned(),
             },
             check_updates: true,
+            search_engine: SearchEngine::default(),
             ignored_apps: Vec::new(),
         }
     }
@@ -55,7 +59,14 @@ impl ClipboardStore {
             };
         let check_updates =
             self.setting(CHECK_UPDATES)?.map_or(defaults.check_updates, |value| value == "1");
-        Ok(Settings { launcher_hotkey, check_updates, ignored_apps: self.ignored_apps()? })
+        let search_engine =
+            self.setting(SEARCH_ENGINE)?.and_then(|name| SearchEngine::named(&name));
+        Ok(Settings {
+            launcher_hotkey,
+            check_updates,
+            search_engine: search_engine.unwrap_or_default(),
+            ignored_apps: self.ignored_apps()?,
+        })
     }
 
     /// # Errors
@@ -72,6 +83,12 @@ impl ClipboardStore {
     /// Returns an error when SQLite cannot store the setting.
     pub fn save_update_checks(&self, enabled: bool) -> Result<(), ClipboardError> {
         self.save_setting(CHECK_UPDATES, if enabled { "1" } else { "0" })
+    }
+
+    /// # Errors
+    /// Returns an error when SQLite cannot store the setting.
+    pub fn save_search_engine(&self, engine: SearchEngine) -> Result<(), ClipboardError> {
+        self.save_setting(SEARCH_ENGINE, engine.name())
     }
 
     /// Applications left out of the history, by name.
@@ -141,12 +158,14 @@ mod tests {
         };
         store.save_launcher_hotkey(&hotkey)?;
         store.save_update_checks(false)?;
+        store.save_search_engine(SearchEngine::Brave)?;
         store.set_ignored("KeePass", true)?;
         assert_eq!(
             store.settings()?,
             Settings {
                 launcher_hotkey: hotkey,
                 check_updates: false,
+                search_engine: SearchEngine::Brave,
                 ignored_apps: vec!["KeePass".to_owned()],
             }
         );

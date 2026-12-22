@@ -24,7 +24,7 @@ use eskaisrun_core::{
     files::FileAction,
     root_item_actions,
     snippets::SnippetAction,
-    web::web_pages,
+    web::{SearchEngine, web_pages},
 };
 use eskaisrun_providers::{
     applications::{ApplicationEntry, ApplicationPackaging},
@@ -402,7 +402,8 @@ impl Launcher {
     fn collect_root(&mut self) {
         self.root_results = self.root_search.results(ROOT_RESULT_LIMIT);
         if self.state.active_view() == LauncherViewId::RootSearch {
-            self.root_results.extend(web_items(self.state.query()));
+            let engine = self.settings.stored.search_engine;
+            self.root_results.extend(web_items(self.state.query(), engine));
         }
         if self.state.active_view() == LauncherViewId::RootSearch {
             self.state.clamp_result_selection(self.root_results.len());
@@ -657,8 +658,8 @@ fn root_items(
 }
 
 /// The web comes after every application and command. `Up` goes straight to it.
-fn web_items(query: &str) -> impl Iterator<Item = RootItem> {
-    web_pages(query).into_iter().map(|page| RootItem {
+fn web_items(query: &str, engine: SearchEngine) -> impl Iterator<Item = RootItem> {
+    web_pages(query, engine).into_iter().map(|page| RootItem {
         key: RootItemKey::new(RootItemKind::WebPage, page.url),
         title: page.title,
         subtitle: None,

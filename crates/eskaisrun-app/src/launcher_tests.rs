@@ -247,13 +247,13 @@ fn the_web_comes_after_everything_else() {
 
     harness.press(Key::Text("editor".to_owned()));
     assert_eq!(harness.ui.state.root_results[0].key.id, "editor");
-    assert_eq!(web(&harness), ["Search the web for “editor”"]);
+    assert_eq!(web(&harness), ["Search Google for “editor”"]);
     harness.press(Key::Up);
     let selected = harness.ui.state.selected_root().unwrap();
     assert_eq!(selected.key.kind, RootItemKind::WebPage);
 
     harness.press(Key::Text(".com".to_owned()));
-    assert_eq!(web(&harness), ["Open editor.com", "Search the web for “editor.com”"]);
+    assert_eq!(web(&harness), ["Open editor.com", "Search Google for “editor.com”"]);
 }
 
 #[test]
@@ -751,6 +751,21 @@ fn an_application_is_ignored_from_its_clip_and_recorded_again_from_settings() {
 }
 
 #[test]
+fn the_web_is_searched_with_the_chosen_engine() {
+    let mut harness = Harness::settings(Settings::default());
+    harness.press(Key::Down);
+    harness.press(Key::Enter);
+    assert_eq!(
+        harness.setting_commands(),
+        [SettingCommand::SearchEngine(SearchEngine::DuckDuckGo)]
+    );
+    harness.event(AppEvent::ActivateRoot { previous_foreground: None });
+    harness.type_text("rust");
+    let last = harness.ui.state.root_results.last().unwrap();
+    assert_eq!(last.key.id, "https://duckduckgo.com/?q=rust");
+}
+
+#[test]
 fn the_shortcut_offers_its_default_only_when_it_is_another() {
     let mut harness = Harness::settings(Settings::default());
     assert_eq!(harness.ui.state.setting_actions(&SettingRow::Shortcut).len(), 1);
@@ -783,6 +798,7 @@ fn new_versions_are_looked_for_once_a_day() {
     harness.ctrl(',');
     harness.press(Key::Down);
     harness.press(Key::Down);
+    harness.press(Key::Down);
     harness.press(Key::Enter);
     assert_eq!(checks(&harness), 1);
     harness.event(AppEvent::UpdateChecked(Ok("999.0.0".to_owned())));
@@ -793,6 +809,7 @@ fn new_versions_are_looked_for_once_a_day() {
 #[test]
 fn nobody_is_asked_for_versions_once_it_is_turned_off() {
     let mut harness = Harness::settings(Settings::default());
+    harness.press(Key::Down);
     harness.press(Key::Down);
     harness.press(Key::Enter);
     assert_eq!(harness.setting_commands(), [SettingCommand::CheckUpdates(false)]);

@@ -5,6 +5,9 @@
 
 mod canvas;
 mod desktop;
+mod hdr;
+mod highlights;
+mod note;
 mod paint;
 mod session;
 
@@ -28,24 +31,34 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-            GetMessageW, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IsWindowVisible, LoadCursorW, MSG,
-            PostQuitMessage, RegisterClassW, SW_SHOW, SetCursor, SetForegroundWindow, ShowWindow,
-            TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
+            GetMessageW, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW,
+            MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetCursor, SetForegroundWindow,
+            SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, WA_INACTIVE,
+            WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
             WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-            WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
 
+pub use self::hdr::{HDR_ARGUMENT, copy_hdr_screens};
 use self::{
     canvas::{Point, Rect},
-    desktop::{Desktop, Font, monitors, show},
+    desktop::{Desktop, Font, monitors, show, windows},
+    hdr::HdrCopy,
     paint::Screenshot,
     session::{Pointer, Session, Step},
 };
-use super::{clipboard::wait_until, last_os_error, pointer, wide};
+use super::{
+    clipboard::{clipboard_text, wait_until},
+    last_os_error, pointer, wide,
+};
 
 const CLASS_NAME: &str = "EskaisRunCapture";
+/// `Ctrl+V` as a character.
+const PASTE: char = '\u{16}';
+/// Asks now and then whether the HDR screens are copied.
+const HDR_TIMER: usize = 1;
 
 /// Only one capture at a time.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -69,6 +82,7 @@ struct Overlay {
     session: Session,
     desktop: Desktop,
     font: Font,
+    hdr: HdrCopy,
     pressed_at: Option<Point>,
     ended: Option<Step>,
     /// When the capture was asked for, until its first frame is on screen.
@@ -116,12 +130,16 @@ fn run(options: CaptureOptions, asked_at: Instant) -> Result<Option<Vec<u8>>, St
         }
     }
 
+    let hdr = HdrCopy::start();
     let desktop = Desktop::copy()?;
     let area = desktop.area();
+    let monitors = monitors();
+    let windows = windows(&monitors, area);
     let overlay = Overlay {
-        session: Session::new(monitors(), options.annotate),
+        session: Session::new(monitors, windows, options.annotate),
         desktop,
         font: Font::load(options.font),
+        hdr,
         pressed_at: None,
         ended: None,
         asked_at: Some(asked_at),
@@ -136,9 +154,8 @@ fn run(options: CaptureOptions, asked_at: Instant) -> Result<Option<Vec<u8>>, St
     }
     let overlay = OVERLAY.take();
     shown?;
-    Ok(overlay
-        .filter(|overlay| overlay.ended == Some(Step::Finish))
-        .and_then(|overlay| paint::picture(&overlay.desktop, &overlay.font, &overlay.session)))
+    let finished = overlay.filter(|overlay| overlay.ended == Some(Step::Finish));
+    Ok(finished.and_then(Overlay::into_picture))
 }
 
 /// Show the overlay until the capture ends.
@@ -186,6 +203,11 @@ fn open_window(area: Rect) -> Result<(), String> {
             (&raw const disabled).cast(),
             4,
         );
+        // The copy of the HDR screens may still be on its way, and must not show this window.
+        if with_overlay(|overlay| overlay.hdr.is_done()) == Some(false) {
+            SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
+            SetTimer(window, HDR_TIMER, 30, None);
+        }
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
         while GetMessageW(&raw mut message, null_mut(), 0, 0) > 0 {
@@ -205,6 +227,12 @@ fn with_overlay<T>(action: impl FnOnce(&mut Overlay) -> T) -> Option<T> {
 }
 
 impl Overlay {
+    fn into_picture(mut self) -> Option<Vec<u8>> {
+        let selection = self.session.selection()?;
+        self.desktop.correct_hdr(selection, &self.hdr);
+        paint::picture(&self.desktop, &self.font, &self.session)
+    }
+
     fn draw(&self, device: HDC, part: Rect) {
         let canvas = paint::view(&self.desktop, &self.font, &self.session, part);
         show(device, self.desktop.area(), part.intersection(self.desktop.area()), &canvas.pixels);
@@ -280,9 +308,26 @@ unsafe extern "system" fn window_procedure(
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => on_mouse(window, message, lparam),
         WM_CHAR => u32::try_from(wparam).ok().and_then(char::from_u32).and_then(|character| {
             with_overlay(|overlay| {
-                overlay.change(window, |session| session.type_character(character))
+                overlay.change(window, |session| {
+                    if character == PASTE {
+                        clipboard_text().map_or(Step::Continue, |text| session.paste(&text))
+                    } else {
+                        session.type_character(character)
+                    }
+                })
             })
         }),
+        WM_TIMER => {
+            if with_overlay(|overlay| overlay.hdr.is_done()) == Some(true) {
+                // SAFETY: `window` belongs to this thread. From now on, whoever shares the screen
+                // shows this window too.
+                unsafe {
+                    KillTimer(window, HDR_TIMER);
+                    SetWindowDisplayAffinity(window, WDA_NONE);
+                }
+            }
+            return 0;
+        }
         WM_RBUTTONUP => with_overlay(|overlay| overlay.change(window, |_| Step::Cancel)),
         // Another window came to the front: do not stay over it.
         WM_ACTIVATE if u32::try_from(wparam & 0xffff) == Ok(WA_INACTIVE) => {

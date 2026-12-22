@@ -1,5 +1,6 @@
 //! What the clipboard thread does with settings.
 
+use eskaisrun_core::web::SearchEngine;
 use eskaisrun_providers::clipboard::{ClipboardStore, StoredCommandHotkey};
 
 use super::{AppEvent, EventSink, clipboard::ClipboardWorker, text};
@@ -8,6 +9,7 @@ use super::{AppEvent, EventSink, clipboard::ClipboardWorker, text};
 pub(crate) enum SettingCommand {
     LauncherHotkey(StoredCommandHotkey),
     CheckUpdates(bool),
+    SearchEngine(SearchEngine),
     /// Leave an application out of the history, or record it again.
     Ignore {
         app: String,
@@ -29,6 +31,7 @@ pub(super) fn run(
     match command {
         SettingCommand::LauncherHotkey(hotkey) => store.save_launcher_hotkey(&hotkey),
         SettingCommand::CheckUpdates(enabled) => store.save_update_checks(enabled),
+        SettingCommand::SearchEngine(engine) => store.save_search_engine(engine),
         SettingCommand::Ignore { app, ignored } => {
             store.set_ignored(&app, ignored).map_err(text)?;
             ui_events.send(AppEvent::IgnoredApps(store.ignored_apps().map_err(text)?));

@@ -2,7 +2,7 @@
 
 use super::{
     canvas::{Canvas, Color, FINE, FinePoint, Mask, Point, Rect, dimmed},
-    session::{Button, Session, Shape, Tool, Toolbar},
+    session::{Button, Note, Session, Shape, Tool, Toolbar},
 };
 
 /// The red of eskais-ui's `destructive`: it stands out on light and dark screens.
@@ -60,7 +60,7 @@ pub(super) fn view(
     session: &Session,
     part: Rect,
 ) -> Canvas {
-    let selection = session.selection().unwrap_or_default();
+    let selection = session.highlighted().unwrap_or_default();
     let mut canvas = cut(
         shot,
         part,
@@ -69,13 +69,19 @@ pub(super) fn view(
         },
     );
     let everywhere = canvas.clip;
-    if session.selection().is_some() {
+    if session.highlighted().is_some() {
         canvas.clip = everywhere.intersection(selection);
         shapes(&mut canvas, typeface, session);
         canvas.clip = everywhere;
         for side in selection.grown(1).sides(1) {
             canvas.fill(side, PRIMARY);
         }
+    }
+    if let (Some(area), Some(note)) = (session.note_area(), session.note()) {
+        let radius = note.padding;
+        canvas.round_box(area, radius, POPOVER);
+        canvas.ring(area, radius, 1, BORDER);
+        write_note(&mut canvas, typeface, &note, area, session.is_writing_note());
     }
     if let Some((area, text)) = session.size_label() {
         label(&mut canvas, typeface, area, &text);
@@ -89,7 +95,7 @@ pub(super) fn view(
     canvas
 }
 
-/// The selected part with its shapes, as a 32-bit `CF_DIB` block.
+/// The selected part with its shapes and its note, as a 32-bit `CF_DIB` block.
 pub(super) fn picture(
     shot: &impl Screenshot,
     typeface: &impl Typeface,
@@ -99,9 +105,16 @@ pub(super) fn picture(
     let selection = session.selection()?.intersection(shot.area());
     let mut canvas = cut(shot, selection, |_, color| color & 0x00ff_ffff);
     shapes(&mut canvas, typeface, session);
+    let mut area = selection;
+    if let Some(note) = session.note() {
+        area = Rect::sized(area.left, area.top, note.width, area.height() + note.height());
+        canvas = with_room(&canvas, selection, area)?;
+        let below = Rect { top: selection.bottom, ..area };
+        write_note(&mut canvas, typeface, &note, below, false);
+    }
 
-    let width = u32::try_from(selection.width()).ok()?;
-    let height = u32::try_from(selection.height()).ok()?;
+    let width = u32::try_from(area.width()).ok()?;
+    let height = u32::try_from(area.height()).ok()?;
     let size = canvas.pixels.len() * size_of::<Color>();
     let mut dib = Vec::with_capacity(HEADER + size);
     let bytes = u32::try_from(size).ok()?;
@@ -113,6 +126,40 @@ pub(super) fn picture(
         dib.extend(row.iter().flat_map(|pixel| pixel.to_le_bytes()));
     }
     Some(dib)
+}
+
+/// The same picture in the corner of a larger one.
+fn with_room(canvas: &Canvas, from: Rect, to: Rect) -> Option<Canvas> {
+    let width = usize::try_from(to.width()).ok()?;
+    let height = usize::try_from(to.height()).ok()?;
+    let mut pixels = Vec::with_capacity(width * height);
+    for row in canvas.pixels.chunks_exact(usize::try_from(from.width()).ok()?.max(1)) {
+        pixels.extend_from_slice(row);
+        pixels.resize(pixels.len() + width - row.len().min(width), POPOVER);
+    }
+    pixels.resize(width * height, POPOVER);
+    Some(Canvas::new(to, pixels))
+}
+
+fn write_note(
+    canvas: &mut Canvas,
+    typeface: &impl Typeface,
+    note: &Note,
+    area: Rect,
+    writing: bool,
+) {
+    let left = area.left + note.padding;
+    let mut end = Point { x: left, y: area.top + note.padding };
+    for (line, index) in note.lines.iter().zip(0..) {
+        let at = Point { x: left, y: area.top + note.padding + note.line_height() * index };
+        let mask = typeface.mask(line, note.size);
+        canvas.text(&mask, at, FOREGROUND);
+        end = Point { x: left + i32::try_from(mask.width).unwrap_or(0) + 1, y: at.y };
+    }
+    if writing {
+        let caret = Rect::sized(end.x, end.y, (note.size / 8).max(1), note.size * 5 / 4);
+        canvas.fill(caret, FOREGROUND);
+    }
 }
 
 fn shapes(canvas: &mut Canvas, typeface: &impl Typeface, session: &Session) {
@@ -179,15 +226,17 @@ fn draw_toolbar(canvas: &mut Canvas, session: &Session, toolbar: Toolbar) {
     canvas.ring(toolbar.area, radius, 1, BORDER);
     for (button, area) in toolbar.buttons() {
         let selected = match button {
-            Button::Tool(tool) => tool == session.tool(),
+            Button::Tool(tool) => tool == session.tool() && !session.is_writing_note(),
+            Button::Note => session.is_writing_note(),
             Button::Undo | Button::Cancel | Button::Copy => false,
         };
         let hovered = session.hover() == Some(button);
         let ink = match button {
-            Button::Tool(_) if selected => PRIMARY_FOREGROUND,
+            _ if selected => PRIMARY_FOREGROUND,
             Button::Undo if !session.can_undo() => BORDER,
-            Button::Tool(_) | Button::Undo | Button::Cancel if !hovered => MUTED_FOREGROUND,
-            Button::Tool(_) | Button::Undo | Button::Cancel | Button::Copy => FOREGROUND,
+            Button::Copy => FOREGROUND,
+            _ if hovered => FOREGROUND,
+            Button::Tool(_) | Button::Note | Button::Undo | Button::Cancel => MUTED_FOREGROUND,
         };
         if selected {
             canvas.round_box(area.grown(-1), area.height() / 2 - 1, PRIMARY);
@@ -213,6 +262,11 @@ const fn strokes(button: Button) -> &'static [&'static [(i64, i64)]] {
             &[(4, 6), (20, 6), (20, 18), (4, 18), (4, 6)],
             &[(4, 18), (16, 6)],
             &[(8, 18), (20, 6)],
+        ],
+        Button::Note => &[
+            &[(4, 5), (20, 5), (20, 17), (9, 17), (4, 21), (4, 5)],
+            &[(8, 9), (16, 9)],
+            &[(8, 13), (13, 13)],
         ],
         Button::Undo => &[
             &[(9, 14), (4, 9), (9, 4)],
@@ -276,7 +330,8 @@ mod tests {
     const SCREEN: Rect = Rect { left: -100, top: -50, right: 500, bottom: 350 };
 
     fn selected(from: Point, to: Point) -> (Desktop, Session) {
-        let mut session = Session::new(vec![Monitor { area: SCREEN, percent: 100 }], true);
+        let mut session =
+            Session::new(vec![Monitor { area: SCREEN, percent: 100 }], Vec::new(), true);
         session.press(from);
         session.drag(Some(from), to);
         session.release();
@@ -295,6 +350,24 @@ mod tests {
         assert_eq!(dib.len(), 40 + 30 * 20 * 4);
         assert_eq!(dib[4..12], [30, 0, 0, 0, 20, 0, 0, 0]);
         assert!((0..600).all(|index| pixel(&dib, 30, index % 30, index / 30) == PAPER));
+    }
+
+    #[test]
+    fn the_note_goes_below_the_picture_and_covers_nothing() {
+        let (desktop, mut session) = selected(Point { x: 0, y: 0 }, Point { x: 40, y: 30 });
+        for character in "nab\r".chars() {
+            session.type_character(character);
+        }
+        let dib = picture(&desktop, &Blocks, &session).unwrap();
+        let (width, height) = (320, 30 + 24 + 24);
+        assert_eq!(dib.len(), 40 + width * height * 4);
+        let row = |y: usize| -> Vec<Color> {
+            (0..width).map(|x| pixel(&dib, width, x, height - 1 - y)).collect()
+        };
+        assert!((0..30).all(|y| row(y)[..40] == [PAPER; 40] && row(y)[40..] == [POPOVER; 280]));
+        assert_eq!(row(30), vec![POPOVER; width]);
+        assert_eq!(row(45)[12..44], [FOREGROUND; 32]);
+        assert_eq!(row(45)[44..], [POPOVER; 276]);
     }
 
     #[test]
@@ -326,6 +399,9 @@ mod tests {
             session.drag(Some(from), to);
             session.release();
         }
+        session.type_character('H');
+        session.type_character('\r');
+        session.type_character('n');
         session.type_character('H');
         let whole = view(&desktop, &Blocks, &session, SCREEN);
         let copied = Desktop(SCREEN, whole.pixels);

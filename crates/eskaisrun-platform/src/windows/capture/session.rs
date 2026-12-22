@@ -1,6 +1,9 @@
 //! What the user is selecting and drawing. Knows nothing about windows.
 
-use super::canvas::{Point, Rect};
+use super::{
+    canvas::{Point, Rect},
+    note::wrapped,
+};
 
 /// A press that moves less than this is a click, not a selection.
 const MIN_SELECTION: i32 = 4;
@@ -8,6 +11,10 @@ const BUTTON: i32 = 32;
 const TOOLBAR_PADDING: i32 = 4;
 const GAP: i32 = 8;
 const LABEL_HEIGHT: i32 = 24;
+const NOTE_SIZE: i32 = 16;
+const NOTE_PADDING: i32 = 12;
+/// Narrower captures get a wider note, so it stays readable.
+const MIN_NOTE_WIDTH: i32 = 320;
 
 /// One screen, and how much larger than normal it shows things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,18 +57,20 @@ pub(super) enum Shape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Button {
     Tool(Tool),
+    Note,
     Undo,
     Cancel,
     Copy,
 }
 
 impl Button {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::Tool(Tool::Arrow),
         Self::Tool(Tool::Box),
         Self::Tool(Tool::Pen),
         Self::Tool(Tool::Text),
         Self::Tool(Tool::Redact),
+        Self::Note,
         Self::Undo,
         Self::Cancel,
         Self::Copy,
@@ -74,6 +83,7 @@ impl Button {
             Self::Tool(Tool::Pen) => "Pen · P",
             Self::Tool(Tool::Text) => "Text · T",
             Self::Tool(Tool::Redact) => "Hide · X",
+            Self::Note => "Note below the picture · N",
             Self::Undo => "Undo · Ctrl+Z",
             Self::Cancel => "Cancel · Esc",
             Self::Copy => "Copy · Enter",
@@ -115,6 +125,27 @@ impl Toolbar {
     }
 }
 
+/// The note in lines, and the size of what it needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Note {
+    pub lines: Vec<String>,
+    /// Height of the letters.
+    pub size: i32,
+    pub padding: i32,
+    pub width: i32,
+}
+
+impl Note {
+    pub(super) const fn line_height(&self) -> i32 {
+        self.size * 3 / 2
+    }
+
+    pub(super) fn height(&self) -> i32 {
+        let lines = i32::try_from(self.lines.len()).unwrap_or(1);
+        self.line_height() * lines + self.padding * 2
+    }
+}
+
 /// Everything on screen that can change, to redraw only what did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Scene {
@@ -125,6 +156,7 @@ pub(super) struct Scene {
     live: Rect,
     finished_shapes: usize,
     state: Option<(Tool, Option<Button>)>,
+    note: Option<(String, bool)>,
 }
 
 impl Scene {
@@ -143,7 +175,7 @@ impl Scene {
         } else if self.live != next.live || !next.live.is_empty() {
             damage.push(self.live.union(next.live));
         }
-        if self.floating != next.floating || self.state != next.state {
+        if self.floating != next.floating || self.state != next.state || self.note != next.note {
             damage.extend(self.floating.iter().chain(&next.floating));
         }
         damage.retain(|part| !part.is_empty());
@@ -153,6 +185,10 @@ impl Scene {
 
 pub(super) struct Session {
     monitors: Vec<Monitor>,
+    /// What a click selects: the areas of the windows, those in front first.
+    windows: Vec<Rect>,
+    /// The window under the pointer, while nothing is selected.
+    pointed: Option<Rect>,
     /// Offer the tools instead of finishing with the selection.
     annotate: bool,
     selection: Option<Rect>,
@@ -162,12 +198,17 @@ pub(super) struct Session {
     /// The shape being drawn, or the text being typed.
     live: Option<Shape>,
     hover: Option<Button>,
+    note: String,
+    /// While writing the note, what it said before.
+    note_before: Option<String>,
 }
 
 impl Session {
-    pub(super) const fn new(monitors: Vec<Monitor>, annotate: bool) -> Self {
+    pub(super) const fn new(monitors: Vec<Monitor>, windows: Vec<Rect>, annotate: bool) -> Self {
         Self {
             monitors,
+            windows,
+            pointed: None,
             annotate,
             selection: None,
             selecting_from: None,
@@ -175,7 +216,14 @@ impl Session {
             shapes: Vec::new(),
             live: None,
             hover: None,
+            note: String::new(),
+            note_before: None,
         }
+    }
+
+    /// The selection, or the window a click would select.
+    pub(super) fn highlighted(&self) -> Option<Rect> {
+        self.selection.or(self.pointed)
     }
 
     pub(super) const fn selection(&self) -> Option<Rect> {
@@ -211,10 +259,10 @@ impl Session {
     /// The screen that shows most of the selection.
     pub(super) fn monitor(&self) -> Monitor {
         let shown = |monitor: &Monitor| {
-            let part = monitor.area.intersection(self.selection.unwrap_or_default());
+            let part = monitor.area.intersection(self.highlighted().unwrap_or_default());
             if part.is_empty() { 0 } else { i64::from(part.width()) * i64::from(part.height()) }
         };
-        let fallback = Monitor { area: self.selection.unwrap_or_default(), percent: 100 };
+        let fallback = Monitor { area: self.highlighted().unwrap_or_default(), percent: 100 };
         self.monitors.iter().copied().max_by_key(shown).unwrap_or(fallback)
     }
 
@@ -226,6 +274,39 @@ impl Session {
     /// Height of the letters written on the capture.
     pub(super) fn text_size(&self) -> i32 {
         self.monitor().scaled(24)
+    }
+
+    pub(super) const fn is_writing_note(&self) -> bool {
+        self.note_before.is_some()
+    }
+
+    /// The note as it goes under the picture.
+    pub(super) fn note(&self) -> Option<Note> {
+        let selection = self.selection.filter(|_| self.selecting_from.is_none())?;
+        if self.note.trim().is_empty() && !self.is_writing_note() {
+            return None;
+        }
+        let monitor = self.monitor();
+        let (size, padding) = (monitor.scaled(NOTE_SIZE), monitor.scaled(NOTE_PADDING));
+        let width = selection.width().max(monitor.scaled(MIN_NOTE_WIDTH));
+        let text = if self.is_writing_note() { &self.note } else { self.note.trim() };
+        Some(Note { lines: wrapped(text, width - padding * 2, size), size, padding, width })
+    }
+
+    /// Where the note is while annotating: below the selection, or over its end without room.
+    pub(super) fn note_area(&self) -> Option<Rect> {
+        let (note, selection, monitor) = (self.note()?, self.selection?, self.monitor());
+        let (screen, gap) = (monitor.area, monitor.scaled(GAP));
+        let tools = monitor.scaled(BUTTON) + monitor.scaled(TOOLBAR_PADDING) * 2;
+        let below = selection.bottom + gap;
+        let needed = gap * 3 + tools + monitor.scaled(LABEL_HEIGHT);
+        let top = if below + note.height() + needed <= screen.bottom {
+            below
+        } else {
+            selection.bottom.min(screen.bottom) - gap * 2 - tools - note.height()
+        };
+        let left = selection.left.min(screen.right - note.width).max(screen.left);
+        Some(Rect::sized(left, top, note.width.min(screen.width()), note.height()))
     }
 
     pub(super) fn toolbar(&self) -> Option<Toolbar> {
@@ -243,12 +324,16 @@ impl Session {
         let screen = monitor.area;
         let left = (selection.right - width).min(screen.right - gap - width).max(screen.left + gap);
         // Below the selection, else above it, else inside it.
-        let below = selection.bottom + gap;
+        let note = self.note_area();
+        // A note over the picture leaves room for the tools under it.
+        let inside = note.is_some_and(|note| note.top < selection.bottom);
+        let end = note.map_or(selection.bottom, |note| selection.bottom.max(note.bottom));
+        let below = end + gap;
         let above = selection.top - gap - height;
         let needed = gap / 2 + label + gap;
-        let top = if below + height + needed <= screen.bottom {
+        let top = if !inside && below + height + needed <= screen.bottom {
             below
-        } else if above - needed >= screen.top {
+        } else if !inside && above - needed >= screen.top {
             above
         } else {
             selection.bottom.min(screen.bottom) - gap - height
@@ -266,7 +351,8 @@ impl Session {
 
     /// The size of the selection, written over its corner while it is made.
     pub(super) fn size_label(&self) -> Option<(Rect, String)> {
-        let selection = self.selection.filter(|_| self.selecting_from.is_some())?;
+        let chosen = self.selection.is_some() && self.selecting_from.is_none();
+        let selection = self.highlighted().filter(|_| !chosen)?;
         let monitor = self.monitor();
         let text = format!("{} × {}", selection.width(), selection.height());
         let height = monitor.scaled(LABEL_HEIGHT);
@@ -282,12 +368,14 @@ impl Session {
         let mut floating: Vec<Rect> = toolbar.iter().map(|toolbar| toolbar.area).collect();
         floating.extend(toolbar.and_then(|toolbar| toolbar.hint).map(|(area, _)| area));
         floating.extend(self.size_label().map(|(area, _)| area));
+        floating.extend(self.note_area());
         Scene {
-            selection: self.selection.unwrap_or_default(),
+            selection: self.highlighted().unwrap_or_default(),
             floating,
             live: self.live.as_ref().map(|shape| self.reach(shape)).unwrap_or_default(),
             finished_shapes: self.shapes.len(),
             state: toolbar.map(|_| (self.tool, self.hover)),
+            note: self.note().map(|_| (self.note.clone(), self.is_writing_note())),
         }
     }
 
@@ -330,10 +418,11 @@ impl Session {
                 });
             }
             // Starting over would lose what is drawn.
-            Some(_) if self.can_undo() => {}
+            Some(_) if self.can_undo() || !self.note.is_empty() => {}
             Some(_) | None => {
                 self.selecting_from = Some(at);
                 self.selection = None;
+                self.point(at);
             }
         }
         Step::Continue
@@ -343,10 +432,16 @@ impl Session {
     pub(super) fn drag(&mut self, drawing_from: Option<Point>, to: Point) {
         self.hover = None;
         if let Some(from) = self.selecting_from {
-            self.selection = Some(Rect::between(from, to));
+            // Until the pointer moves it can still be a click on a window.
+            let area = Rect::between(from, to);
+            let moved = area.width() >= MIN_SELECTION || area.height() >= MIN_SELECTION;
+            self.selection = moved.then_some(area);
             return;
         }
         let Some(from) = drawing_from else {
+            if self.selection.is_none() {
+                self.point(to);
+            }
             self.hover = self.toolbar().and_then(|toolbar| {
                 toolbar.buttons().find(|(_, area)| area.contains(to)).map(|(button, _)| button)
             });
@@ -364,11 +459,17 @@ impl Session {
         }
     }
 
+    /// Offer the window at a position.
+    fn point(&mut self, at: Point) {
+        self.pointed = self.windows.iter().copied().find(|window| window.contains(at));
+    }
+
     pub(super) fn release(&mut self) -> Step {
         if self.selecting_from.take().is_some() {
-            self.selection = self.selection.filter(|selection| {
+            self.selection = self.highlighted().filter(|selection| {
                 selection.width() >= MIN_SELECTION && selection.height() >= MIN_SELECTION
             });
+            self.pointed = None;
             return if self.selection.is_some() && !self.annotate {
                 Step::Finish
             } else {
@@ -392,10 +493,10 @@ impl Session {
         const UNDO: char = '\u{1a}';
         const ESCAPE: char = '\u{1b}';
 
-        if let Some(Shape::Text { text, .. }) = &mut self.live {
+        if let Some(text) = self.written() {
             match character {
                 ENTER => self.finish_text(),
-                ESCAPE => self.live = None,
+                ESCAPE => self.discard_text(),
                 BACKSPACE => {
                     text.pop();
                 }
@@ -414,13 +515,46 @@ impl Session {
             'p' => self.click(Button::Tool(Tool::Pen)),
             't' => self.click(Button::Tool(Tool::Text)),
             'x' => self.click(Button::Tool(Tool::Redact)),
+            'n' => self.click(Button::Note),
             _ => Step::Continue,
+        }
+    }
+
+    /// The text the keyboard goes to.
+    const fn written(&mut self) -> Option<&mut String> {
+        if self.note_before.is_some() {
+            return Some(&mut self.note);
+        }
+        match &mut self.live {
+            Some(Shape::Text { text, .. }) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Add a pasted or dictated text to the one being written.
+    pub(super) fn paste(&mut self, pasted: &str) -> Step {
+        if let Some(text) = self.written() {
+            let words: Vec<&str> = pasted.split_whitespace().collect();
+            text.push_str(&words.join(" "));
+        }
+        Step::Continue
+    }
+
+    fn discard_text(&mut self) {
+        if let Some(before) = self.note_before.take() {
+            self.note = before;
+        } else {
+            self.live = None;
         }
     }
 
     fn click(&mut self, button: Button) -> Step {
         self.finish_text();
         match button {
+            Button::Note if self.selection.is_some() && self.annotate => {
+                self.note_before = Some(self.note.clone());
+            }
+            Button::Note => {}
             Button::Tool(tool) => self.tool = tool,
             Button::Undo => {
                 self.shapes.pop();
@@ -441,6 +575,7 @@ impl Session {
     }
 
     fn finish_text(&mut self) {
+        self.note_before = None;
         if self.is_typing()
             && let Some(shape) = self.live.take()
             && !is_a_click(&shape)
@@ -490,7 +625,8 @@ mod tests {
             Monitor { area: Rect::sized(0, 0, 2560, 1440), percent: 100 },
             Monitor { area: Rect::sized(313, -1080, 1920, 1080), percent: 150 },
         ];
-        Session::new(monitors, annotate)
+        let windows = vec![Rect::sized(50, 50, 300, 200), Rect::sized(0, 0, 2560, 1440)];
+        Session::new(monitors, windows, annotate)
     }
 
     fn drag(session: &mut Session, from: Point, to: Point) -> Step {
@@ -521,7 +657,49 @@ mod tests {
     }
 
     #[test]
-    fn a_click_selects_nothing() {
+    fn a_click_selects_the_window_in_front() {
+        let mut session = session(false);
+        session.drag(None, at(100, 100));
+        assert_eq!(session.highlighted(), Some(Rect::sized(50, 50, 300, 200)));
+        assert_eq!(session.selection(), None);
+        assert_eq!(session.size_label().unwrap().1, "300 × 200");
+        session.drag(None, at(1_000, 100));
+        assert_eq!(session.highlighted(), Some(Rect::sized(0, 0, 2560, 1440)));
+        assert_eq!(drag(&mut session, at(100, 100), at(102, 101)), Step::Finish);
+        assert_eq!(session.selection(), Some(Rect::sized(50, 50, 300, 200)));
+        // Nothing is there.
+        assert_eq!(drag(&mut self::session(false), at(-50, 0), at(-50, 0)), Step::Continue);
+    }
+
+    #[test]
+    fn a_note_is_written_pasted_and_kept() {
+        let mut session = selected();
+        write(&mut session, "nSee ");
+        assert!(session.is_writing_note());
+        session.paste("the  red\r\nbutton");
+        write(&mut session, "!\r");
+        assert_eq!(session.note().unwrap().lines, ["See the red button!"]);
+
+        // Escape goes back to what it said, and another selection would lose it.
+        write(&mut session, "n more\u{1b}");
+        assert_eq!(session.note().unwrap().lines, ["See the red button!"]);
+        drag(&mut session, at(600, 600), at(700, 700));
+        assert_eq!(session.selection(), Some(Rect::sized(100, 100, 400, 300)));
+        assert_eq!(session.type_character('\r'), Step::Finish);
+    }
+
+    #[test]
+    fn without_a_text_to_write_nothing_is_pasted() {
+        let mut session = selected();
+        session.paste("x");
+        assert_eq!(session.scene(), selected().scene());
+        let mut session = self::session(false);
+        write(&mut session, "n");
+        assert!(!session.is_writing_note());
+    }
+
+    #[test]
+    fn a_thin_selection_is_nothing() {
         let mut session = session(false);
         assert_eq!(drag(&mut session, at(10, 10), at(12, 300)), Step::Continue);
         assert_eq!(session.selection(), None);
@@ -634,11 +812,14 @@ mod tests {
                 session.drag(Some(from), to);
                 let (label, _) = session.size_label().unwrap();
                 session.release();
+                session.note = "a note ".repeat(20);
                 session.hover = Some(Button::Undo);
                 let toolbar = session.toolbar().unwrap();
-                for area in [label, toolbar.area, toolbar.hint.unwrap().0] {
+                let note = session.note_area().unwrap();
+                for area in [label, toolbar.area, toolbar.hint.unwrap().0, note] {
                     assert_eq!(area.intersection(screen), area, "{from:?} {to:?}");
                 }
+                assert!(note.intersection(toolbar.area).is_empty(), "{from:?} {to:?}");
             }
         }
     }
